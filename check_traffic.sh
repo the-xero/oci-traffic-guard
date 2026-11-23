@@ -2,13 +2,15 @@
 # OCI 아웃바운드 트래픽 감시 스크립트.
 # 월간 송신(tx) 트래픽이 LIMIT_TIB 를 초과하면 다운로더 컨테이너를 중지하고 Gotify 로 알린다.
 # 월이 바뀌면 잠금을 해제하고, 이 스크립트가 중지했던 컨테이너만 재시작한다.
-# 사용법: check_traffic.sh [--test]   (--test: 알림 전송 테스트만 수행)
+# 사용법: check_traffic.sh [--test|--status]
+#   --test: 설정·현재 사용량 요약 알림 전송 테스트
+#   --status: 현재 사용량 요약 알림 즉시 전송
 set -uo pipefail
 
 # .env 는 이 스크립트가 있는 저장소 루트에서 읽는다 (심볼릭 링크 해석)
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 ENV_FILE="${OCI_TRAFFIC_ENV:-${SCRIPT_DIR}/.env}"
-STATE_DIR="/var/lib/oci-traffic"
+STATE_DIR="${OCI_TRAFFIC_STATE_DIR:-/var/lib/oci-traffic}"
 STATE_FILE="${STATE_DIR}/state"
 HOST="$(hostname)"
 
@@ -24,6 +26,7 @@ AUTO_MIN_MB="500"            # 점검 주기 동안 이 값(MB) 이상 송신한
 AUTO_MAX="3"                 # 1회 점검당 자동 중지 최대 개수
 ARR_NAMES="sonarr radarr lidarr readarr prowlarr bazarr whisparr"
 ARR_ACTION="warn"            # warn: 경고만 / stop: *arr 컨테이너 중지
+DAILY_REPORT_HOUR="09"       # 자동 실행 시 일일 사용량 요약 알림 시각 (0-23, 비우면 끔)
 GOTIFY_TOKEN="${GOTIFY_TOKEN:-}"
 # Gotify URL 정규화: 스킴(https://) 및 /message 엔드포인트 누락 시 자동 보정
 normalize_gotify_url() {
@@ -51,6 +54,80 @@ if [ -z "$GOTIFY_URL" ] || [ -z "$CONTAINERS" ]; then echo "$ENV_FILE 에 GOTIFY
 
 log() { echo "[$(date '+%F %T')] $*"; }
 
+# 바이트를 읽기 쉬운 IEC 단위(MiB/GiB/TiB)로 변환한다.
+format_bytes() {
+    awk -v b="${1:-0}" 'BEGIN{
+        if (b < 1073741824) printf "%.2f MiB", b/1048576;
+        else if (b < 1099511627776) printf "%.2f GiB", b/1073741824;
+        else printf "%.2f TiB", b/1099511627776;
+    }'
+}
+
+# 한도 대비 사용률(%)을 소수점 첫째 자리까지 계산한다.
+calc_pct() {
+    awk -v t="${1:-0}" -v l="${2:-0}" 'BEGIN{
+        if (l <= 0) printf "0.0";
+        else printf "%.1f", (t*100)/l;
+    }'
+}
+
+# 기본 라우트 네트워크 인터페이스를 탐지한다.
+detect_iface() {
+    ip -o route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true
+}
+
+# vnstat 2.x JSON 에서 이번 달 누적 송신 바이트를 조회한다.
+get_monthly_tx_bytes() {
+    local iface="${1:-}" val
+    [ -n "$iface" ] || return 0
+    val="$(vnstat -i "$iface" --json m 2>/dev/null | jq -r --argjson y "$(date +%Y)" --argjson m "$((10#$(date +%m)))" \
+        '[.interfaces[0].traffic.month[]? | select(.date.year==$y and .date.month==$m) | .tx] | add // 0' 2>/dev/null || true)"
+    if [[ "$val" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "$val"
+    fi
+}
+
+# 현재 사용량 요약 블록 문자열을 생성한다.
+build_usage_summary() {
+    local now_month="$1" iface="$2" tx_bytes="$3" limit_bytes="$4" blocked_month="$5" stopped="$6"
+    local limit_fmt status_text tx_fmt pct rem_bytes rem_fmt over_bytes over_fmt
+    limit_fmt="$(format_bytes "$limit_bytes")"
+    if [ "$blocked_month" = "$now_month" ]; then
+        status_text="한도 초과 (차단 중)"
+    else
+        status_text="정상 감시 중"
+    fi
+    if [[ "$tx_bytes" =~ ^[0-9]+$ ]]; then
+        tx_fmt="$(format_bytes "$tx_bytes")"
+        pct="$(calc_pct "$tx_bytes" "$limit_bytes")"
+        if [ "$tx_bytes" -gt "$limit_bytes" ]; then
+            over_bytes=$((tx_bytes - limit_bytes))
+            over_fmt="$(format_bytes "$over_bytes")"
+            rem_fmt="0.00 MiB (초과 ${over_fmt})"
+            status_text="한도 초과 (차단 중)"
+        else
+            rem_bytes=$((limit_bytes - tx_bytes))
+            rem_fmt="$(format_bytes "$rem_bytes")"
+        fi
+        printf '%s\n' \
+            "- 기준 월: ${now_month}" \
+            "- 인터페이스: ${iface:-미감지}" \
+            "- 이번 달 송신량: ${tx_fmt} / ${limit_fmt} (${pct}%)" \
+            "- 잔여량: ${rem_fmt}" \
+            "- 상태: ${status_text}"
+    else
+        printf '%s\n' \
+            "- 기준 월: ${now_month}" \
+            "- 인터페이스: ${iface:-미감지}" \
+            "- 이번 달 송신량: 수집 중 (vnstat 데이터 없음)" \
+            "- 월간 송신 한도: ${limit_fmt}" \
+            "- 상태: ${status_text}"
+    fi
+    if [ -n "$stopped" ]; then
+        printf '%s\n' "- 중지된 컨테이너: ${stopped}"
+    fi
+}
+
 # Gotify 전송: 제목은 항상 "[호스트네임] 제목"
 # $1 제목, $2 본문, $3 우선순위
 notify() {
@@ -72,10 +149,17 @@ notify() {
 }
 
 if [ "${1:-}" = "--test" ]; then
+    NOW_MONTH="$(date +%Y-%m)"
+    LIMIT_BYTES=$((LIMIT_TIB * 1099511627776))
+    BLOCKED_MONTH=""; STOPPED=""; LAST_REPORT_DATE=""
+    # shellcheck disable=SC1090
+    [ -r "$STATE_FILE" ] && . "$STATE_FILE"
     if [ -n "$IFACE" ]; then
         test_iface="$IFACE"
+        query_iface="$IFACE"
     else
-        detected_iface="$(ip -o route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true)"
+        detected_iface="$(detect_iface)"
+        query_iface="$detected_iface"
         test_iface="${detected_iface:+${detected_iface} (자동 감지)}"
         test_iface="${test_iface:-자동 감지}"
     fi
@@ -89,32 +173,53 @@ if [ "${1:-}" = "--test" ]; then
     else
         arr_info="${ARR_ACTION} (경고만)"
     fi
+    if [[ "$DAILY_REPORT_HOUR" =~ ^[0-9]{1,2}$ ]] && [ "$((10#$DAILY_REPORT_HOUR))" -ge 0 ] && [ "$((10#$DAILY_REPORT_HOUR))" -le 23 ]; then
+        daily_info="매일 ${DAILY_REPORT_HOUR}시 이후 1회"
+    elif [ -n "$DAILY_REPORT_HOUR" ]; then
+        daily_info="비활성 (잘못된 값: ${DAILY_REPORT_HOUR})"
+    else
+        daily_info="비활성"
+    fi
+    test_tx_bytes="$(get_monthly_tx_bytes "$query_iface")"
+    usage_summary="$(build_usage_summary "$NOW_MONTH" "$test_iface" "$test_tx_bytes" "$LIMIT_BYTES" "$BLOCKED_MONTH" "$STOPPED")"
     test_msg="알림 전송 테스트입니다.
 
 [기본 설정]
 - 호스트: ${HOST}
 - 인터페이스: ${test_iface}
-- 월간 송신 한도: ${LIMIT_TIB} TiB
+- 월간 송신 한도: $(format_bytes "$LIMIT_BYTES")
 - 중지 대상 컨테이너: ${CONTAINERS}
 - 자동 탐지: ${auto_info}
 - 보호 컨테이너: ${PROTECTED:-없음}
 - *arr 감지 동작: ${arr_info}
-- Gotify URL: ${GOTIFY_URL}"
+- 일일 요약 알림: ${daily_info}
+- Gotify URL: ${GOTIFY_URL}
+
+[현재 사용량]
+${usage_summary}"
     notify "트래픽 감시 테스트" "$test_msg" 5
     exit $?
 fi
 
+FORCE_REPORT="false"
+[ "${1:-}" = "--status" ] && FORCE_REPORT="true"
+IS_MANUAL="false"
+# 터미널 직접 실행(systemd 실행 제외) 또는 --status 지정 시 수동 실행으로 간주
+if [ "$FORCE_REPORT" = "true" ] || { [ -t 1 ] && [ -z "${INVOCATION_ID:-}" ]; }; then
+    IS_MANUAL="true"
+fi
+
 # 인터페이스 자동 감지: 기본 라우트의 dev
 if [ -z "$IFACE" ]; then
-    IFACE="$(ip -o route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+    IFACE="$(detect_iface)"
 fi
 [ -z "$IFACE" ] && { log "네트워크 인터페이스를 감지하지 못했습니다."; exit 2; }
 
 mkdir -p "$STATE_DIR"
-BLOCKED_MONTH=""; STOPPED=""
+BLOCKED_MONTH=""; STOPPED=""; LAST_REPORT_DATE=""
 # shellcheck disable=SC1090
 [ -f "$STATE_FILE" ] && . "$STATE_FILE"
-save_state() { printf 'BLOCKED_MONTH="%s"\nSTOPPED="%s"\n' "$1" "$2" > "$STATE_FILE"; }
+save_state() { printf 'BLOCKED_MONTH="%s"\nSTOPPED="%s"\nLAST_REPORT_DATE="%s"\n' "$1" "$2" "$3" > "$STATE_FILE"; }
 
 NOW_MONTH="$(date +%Y-%m)"
 
@@ -124,9 +229,10 @@ if [ -n "$BLOCKED_MONTH" ] && [ "$BLOCKED_MONTH" != "$NOW_MONTH" ]; then
     for c in $STOPPED; do
         docker start "$c" >/dev/null 2>&1 && started="$started $c"
     done
-    save_state "" ""
-    notify "트래픽 제한 해제" "새 달(${NOW_MONTH})이 시작되어 잠금을 해제했습니다. 재시작한 컨테이너:${started:- 없음}" 5
     BLOCKED_MONTH=""
+    STOPPED=""
+    save_state "" "" "$LAST_REPORT_DATE"
+    notify "트래픽 제한 해제" "새 달(${NOW_MONTH})이 시작되어 잠금을 해제했습니다. 재시작한 컨테이너:${started:- 없음}" 5
 fi
 
 
@@ -156,80 +262,109 @@ if command -v docker >/dev/null 2>&1; then
 fi
 
 # 이번 달 송신 바이트 (vnstat 2.x JSON)
-TX_BYTES="$(vnstat -i "$IFACE" --json m 2>/dev/null | jq -r --argjson y "$(date +%Y)" --argjson m "$((10#$(date +%m)))" \
-    '[.interfaces[0].traffic.month[]? | select(.date.year==$y and .date.month==$m) | .tx] | add // 0')"
-if ! [[ "$TX_BYTES" =~ ^[0-9]+$ ]]; then
+TX_BYTES="$(get_monthly_tx_bytes "$IFACE")"
+if [ -z "$TX_BYTES" ]; then
     log "vnstat 데이터를 읽지 못했습니다 (iface=${IFACE}). 수집 시작 직후라면 정상일 수 있습니다."
     exit 0
 fi
 LIMIT_BYTES=$((LIMIT_TIB * 1099511627776))
-log "iface=${IFACE} tx=${TX_BYTES} limit=${LIMIT_BYTES}"
+TX_FMT="$(format_bytes "$TX_BYTES")"
+LIMIT_FMT="$(format_bytes "$LIMIT_BYTES")"
+USAGE_PCT="$(calc_pct "$TX_BYTES" "$LIMIT_BYTES")"
+log "iface=${IFACE} tx=${TX_FMT} limit=${LIMIT_FMT} (${USAGE_PCT}%)"
 
-[ "$TX_BYTES" -le "$LIMIT_BYTES" ] && exit 0
+SENT_ALERT="false"
+if [ "$TX_BYTES" -gt "$LIMIT_BYTES" ]; then
+    # ---- 한도 초과: 컨테이너 중지 ----
+    RUNNING="$(docker ps --format '{{.Names}}' 2>/dev/null || true)"
+    newly_stopped=""; not_found=""; auto_stopped=""; arr_found=""; arr_stopped=""
+    stop_container() { docker stop "$1" >/dev/null 2>&1; }
 
-# ---- 한도 초과: 컨테이너 중지 ----
-RUNNING="$(docker ps --format '{{.Names}}' 2>/dev/null || true)"
-newly_stopped=""; not_found=""; auto_stopped=""; arr_found=""; arr_stopped=""
-stop_container() { docker stop "$1" >/dev/null 2>&1; }
-
-# 1) 지정 목록
-for c in $CONTAINERS; do
-    if grep -qx "$c" <<<"$RUNNING"; then
-        stop_container "$c" && newly_stopped="$newly_stopped $c"
-    else
-        not_found="$not_found $c"
-    fi
-done
-
-# 2) 자동 탐지: 증가분이 큰 순으로, 보호 목록/이미 처리한 컨테이너 제외
-if [ "$AUTO_DETECT" = "true" ] && [ -n "$DELTAS" ]; then
-    min_bytes=$((AUTO_MIN_MB * 1048576)); n=0
-    while read -r name delta; do
-        [ -z "$name" ] && continue
-        [ "$n" -ge "$AUTO_MAX" ] && break
-        [ "$delta" -lt "$min_bytes" ] && break
-        grep -qwF -- "$name" <<<"$PROTECTED $newly_stopped" && continue
-        # *arr 는 아래에서 별도 정책으로 처리
-        for a in $ARR_NAMES; do [[ "$name" == *"$a"* ]] && continue 2; done
-        if stop_container "$name"; then
-            mb=$((delta / 1048576)); auto_stopped="$auto_stopped ${name}(${mb}MB)"
-            newly_stopped="$newly_stopped $name"; n=$((n+1))
-        fi
-    done < <(sort -k2,2nr <<<"$DELTAS")
-fi
-
-# 3) *arr 스택 탐지 (이름 또는 이미지에 포함). 기본은 경고만, ARR_ACTION=stop 이면 중지
-while read -r name image; do
-    for a in $ARR_NAMES; do
-        if [[ "${name,,}" == *"$a"* || "${image,,}" == *"$a"* ]]; then
-            arr_found="$arr_found $name"
-            if [ "$ARR_ACTION" = "stop" ] && grep -qwF -- "$name" <<<"$PROTECTED"; then :
-            elif [ "$ARR_ACTION" = "stop" ] && stop_container "$name"; then
-                arr_stopped="$arr_stopped $name"; newly_stopped="$newly_stopped $name"
-            fi
-            break
+    # 1) 지정 목록
+    for c in $CONTAINERS; do
+        if grep -qx "$c" <<<"$RUNNING"; then
+            stop_container "$c" && newly_stopped="$newly_stopped $c"
+        else
+            not_found="$not_found $c"
         fi
     done
-done < <(docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null)
 
-ALL_STOPPED="$(echo "$STOPPED $newly_stopped" | xargs -n1 2>/dev/null | sort -u | xargs)"
-
-# 알림: 최초 차단이거나 이번에 새로 중지한 컨테이너가 있을 때만
-used_tib="$(awk -v b="$TX_BYTES" 'BEGIN{printf "%.2f", b/1099511627776}')"
-if [ "$BLOCKED_MONTH" != "$NOW_MONTH" ] || [ -n "$newly_stopped" ]; then
-    arr_msg=""
-    if [ -n "$arr_found" ]; then
-        if [ -n "$arr_stopped" ]; then arr_msg="
-*arr 스택 감지 -> 컨테이너 중지:${arr_stopped}"
-        else arr_msg="
-*arr 스택 감지:${arr_found} -> 자동 다운로드 요청이 업로드를 유발할 수 있으니 점검하세요. (ARR_ACTION=stop 으로 자동 중지 가능)"
-        fi
+    # 2) 자동 탐지: 증가분이 큰 순으로, 보호 목록/이미 처리한 컨테이너 제외
+    if [ "$AUTO_DETECT" = "true" ] && [ -n "$DELTAS" ]; then
+        min_bytes=$((AUTO_MIN_MB * 1048576)); n=0
+        while read -r name delta; do
+            [ -z "$name" ] && continue
+            [[ "$delta" =~ ^[0-9]+$ ]] || continue
+            [ "$n" -ge "$AUTO_MAX" ] && break
+            [ "$delta" -lt "$min_bytes" ] && break
+            grep -qwF -- "$name" <<<"$PROTECTED $newly_stopped" && continue
+            # *arr 는 아래에서 별도 정책으로 처리
+            for a in $ARR_NAMES; do [[ "$name" == *"$a"* ]] && continue 2; done
+            if stop_container "$name"; then
+                delta_fmt="$(format_bytes "$delta")"
+                auto_stopped="$auto_stopped ${name}(${delta_fmt})"
+                newly_stopped="$newly_stopped $name"; n=$((n+1))
+            fi
+        done < <(sort -k2,2nr <<<"$DELTAS")
     fi
-    notify "OCI 업로드 트래픽 ${LIMIT_TIB}TiB 도달" \
-"이번 달 송신량 ${used_tib} TiB (한도 ${LIMIT_TIB} TiB, iface ${IFACE}) 초과.
+
+    # 3) *arr 스택 탐지 (이름 또는 이미지에 포함). 기본은 경고만, ARR_ACTION=stop 이면 중지
+    while read -r name image; do
+        for a in $ARR_NAMES; do
+            if [[ "${name,,}" == *"$a"* || "${image,,}" == *"$a"* ]]; then
+                arr_found="$arr_found $name"
+                if [ "$ARR_ACTION" = "stop" ] && grep -qwF -- "$name" <<<"$PROTECTED"; then :
+                elif [ "$ARR_ACTION" = "stop" ] && stop_container "$name"; then
+                    arr_stopped="$arr_stopped $name"; newly_stopped="$newly_stopped $name"
+                fi
+                break
+            fi
+        done
+    done < <(docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null)
+
+    ALL_STOPPED="$(echo "$STOPPED $newly_stopped" | xargs -n1 2>/dev/null | sort -u | xargs)"
+
+    # 알림: 최초 차단이거나 이번에 새로 중지한 컨테이너가 있을 때만
+    if [ "$BLOCKED_MONTH" != "$NOW_MONTH" ] || [ -n "$newly_stopped" ]; then
+        arr_msg=""
+        if [ -n "$arr_found" ]; then
+            if [ -n "$arr_stopped" ]; then arr_msg="
+*arr 스택 감지 -> 컨테이너 중지:${arr_stopped}"
+            else arr_msg="
+*arr 스택 감지:${arr_found} -> 자동 다운로드 요청이 업로드를 유발할 수 있으니 점검하세요. (ARR_ACTION=stop 으로 자동 중지 가능)"
+            fi
+        fi
+        if notify "OCI 업로드 트래픽 ${LIMIT_TIB}TiB 도달" \
+"이번 달 송신량 ${TX_FMT} / 한도 ${LIMIT_FMT} (${USAGE_PCT}%, iface ${IFACE}) 초과.
 중지한 컨테이너:${newly_stopped:- 없음}
 자동 탐지로 중지(최근 송신량):${auto_stopped:- 없음}
-실행 중이 아니거나 존재하지 않아 건너뜀:${not_found:- 없음}${arr_msg}" 8
+실행 중이 아니거나 존재하지 않아 건너뜀:${not_found:- 없음}${arr_msg}" 8; then
+            SENT_ALERT="true"
+        fi
+    fi
+    BLOCKED_MONTH="$NOW_MONTH"
+    STOPPED="$ALL_STOPPED"
+    save_state "$BLOCKED_MONTH" "$STOPPED" "$LAST_REPORT_DATE"
 fi
-save_state "$NOW_MONTH" "$ALL_STOPPED"
+
+# ---- 현재 사용량 요약 알림 (수동 실행은 즉시, 자동 실행은 DAILY_REPORT_HOUR 이후 1일 1회) ----
+NOW_DATE="$(date +%Y-%m-%d)"
+NOW_HOUR="$((10#$(date +%H)))"
+usage_summary="$(build_usage_summary "$NOW_MONTH" "$IFACE" "$TX_BYTES" "$LIMIT_BYTES" "$BLOCKED_MONTH" "$STOPPED")"
+
+if [ "$IS_MANUAL" = "true" ]; then
+    if [ "$SENT_ALERT" = "false" ]; then
+        notify "트래픽 사용량 현황" "[현재 사용량]"$'\n'"${usage_summary}" 5
+    fi
+elif [[ "$DAILY_REPORT_HOUR" =~ ^[0-9]{1,2}$ ]] && [ "$((10#$DAILY_REPORT_HOUR))" -ge 0 ] && [ "$((10#$DAILY_REPORT_HOUR))" -le 23 ]; then
+    if [ "$LAST_REPORT_DATE" != "$NOW_DATE" ] && [ "$NOW_HOUR" -ge "$((10#$DAILY_REPORT_HOUR))" ]; then
+        if [ "$SENT_ALERT" = "true" ]; then
+            LAST_REPORT_DATE="$NOW_DATE"
+            save_state "$BLOCKED_MONTH" "$STOPPED" "$LAST_REPORT_DATE"
+        elif notify "일일 트래픽 사용량 요약" "[현재 사용량]"$'\n'"${usage_summary}" 3; then
+            LAST_REPORT_DATE="$NOW_DATE"
+            save_state "$BLOCKED_MONTH" "$STOPPED" "$LAST_REPORT_DATE"
+        fi
+    fi
+fi
 exit 0

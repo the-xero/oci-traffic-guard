@@ -16,7 +16,8 @@ Oracle Cloud(우분투) 인스턴스의 **월간 아웃바운드(송신) 트래�
      복구가 어려워 지원하지 않습니다. 컨테이너를 중지하면 자동 다운로드 요청도 멈춥니다.)
 4. 최초 1회 `[호스트네임] OCI 업로드 트래픽 9TiB 도달` 알림을 보냅니다. 본문에 중지한 컨테이너와
    (없거나 실행 중이 아니라) 건너뛴 컨테이너 목록이 포함됩니다.
-5. 새 달이 시작되면 잠금을 해제하고, 이 스크립트가 중지했던 컨테이너를 자동으로 재시작한 뒤 해제 알림을 보냅니다.
+5. 수동 실행(터미널 직접 실행 또는 `--status`) 시 현재 사용량(MiB/GiB/TiB 자동 변환, 사용률 %)을 즉시 알림으로 보내며, systemd 자동 실행 시에는 `DAILY_REPORT_HOUR` 이후 하루 1회 일일 요약을 보냅니다.
+6. 새 달이 시작되면 잠금을 해제하고, 이 스크립트가 중지했던 컨테이너를 자동으로 재시작한 뒤 해제 알림을 보냅니다.
 
 알림 제목은 항상 `[호스트네임] 제목` 형식입니다.
 
@@ -69,6 +70,7 @@ sudo ./install.sh
 | `PROTECTED` | 자동 중지에서 제외할 컨테이너 | `tailscale` |
 | `ARR_NAMES` | *arr 탐지 키워드 | sonarr radarr lidarr readarr prowlarr bazarr whisparr |
 | `ARR_ACTION` | `warn`(경고) / `stop`(중지) | `warn` |
+| `DAILY_REPORT_HOUR` | 일일 사용량 요약 알림 시각 (`0`-`23`, 비우면 끔) | `09` |
 
 > [!NOTE]
 > 한도(`LIMIT_TIB`)는 오라클 프리티어 10 TiB 보다 낮게(기본 9) 두어 점검 주기 사이의 초과 송신 여유분을 확보합니다.
@@ -80,8 +82,9 @@ sudo ./install.sh
 ## 사용 및 확인
 
 ```bash
-sudo ./check_traffic.sh --test            # 알림 전송 테스트 (기본 설정 요약 발송)
-sudo ./check_traffic.sh                   # 수동 점검 1회
+sudo ./check_traffic.sh --test            # 알림 전송 테스트 (기본 설정·현재 사용량 요약 발송)
+sudo ./check_traffic.sh --status          # 현재 사용량 요약 알림 즉시 발송
+sudo ./check_traffic.sh                   # 수동 점검 1회 (터미널 실행 시 현재 사용량 알림 함께 발송)
 systemctl list-timers oci-traffic.timer   # 타이머 상태
 journalctl -u oci-traffic.service -n 50   # 실행 로그
 vnstat -i <IFACE> -m                      # 월간 통계 확인

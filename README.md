@@ -29,8 +29,8 @@ Oracle Cloud(우분투) 인스턴스의 **월간 아웃바운드(송신) 트래�
 ## 설치
 
 ```bash
-git clone <저장소 URL>
-cd oci-limit
+git clone https://git.siane.kr/siane/oci-traffic-guard.git
+cd oci-traffic-guard
 sudo ./install.sh
 ```
 
@@ -40,7 +40,11 @@ sudo ./install.sh
 2. 저장소의 `check_traffic.sh` 에 실행 권한 부여 (`/usr/local/bin` 으로 복사하지 않음)
 3. 저장소 루트에 `.env` 생성 (`.env.example` 복사, 권한 600) 후
    `GOTIFY_URL`, `CONTAINERS`, `GOTIFY_TOKEN` 이 비어 있으면 직접 입력받음 (토큰은 화면에 표시되지 않음)
-4. 기본 인터페이스를 자동 감지해 vnstat 에 등록하고 `oci-traffic.timer` 활성화
+4. 감시 인터페이스를 결정해 `.env` 의 `IFACE` 에 저장하고 vnstat 에 등록한 뒤 `oci-traffic.timer` 활성화
+   - `.env` 에 `IFACE` 가 이미 있으면 그 값을 사용합니다.
+   - 없으면 가상 인터페이스(docker0, br-*, veth*, tailscale* 등)를 뺀 후보를 보여주고 번호로 선택합니다.
+     기본 라우트 인터페이스가 1번(Enter)이며, 후보가 1개이거나 비대화형이면 질문 없이 1번을 적용합니다.
+   - 인터페이스를 바꾸려면 `.env` 의 `IFACE` 를 비우고 `sudo ./install.sh` 를 다시 실행하세요.
 5. 테스트 알림 전송
 
 > 비대화형 환경에서는 `sudo GOTIFY_TOKEN=xxxx ./install.sh` 처럼 토큰을 환경변수로 전달하거나,

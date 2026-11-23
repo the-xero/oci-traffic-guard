@@ -46,9 +46,42 @@ require_value GOTIFY_URL "Gotify URL (예: https://gotify.example.com/message)"
 require_value CONTAINERS "중지할 컨테이너 이름 (공백 구분)"
 require_value GOTIFY_TOKEN "Gotify 토큰" secret
 echo "[4/5] vnstat 인터페이스 등록 및 systemd timer 설정"
-IFACE="$(ip -o route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
-[ -n "$IFACE" ] || { echo "인터페이스 자동 감지 실패"; exit 1; }
-echo "  감지된 인터페이스: $IFACE"
+# 감시 인터페이스 결정: .env 의 IFACE > 자동 감지(후보가 여러 개면 선택)
+DEFAULT_IF="$(ip -o route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+IFACE="$(get_env IFACE)"
+if [ -z "$IFACE" ]; then
+    # 후보: 가상 인터페이스(docker0, br-*, veth*, tailscale*, lo 등)를 제외한 실제 인터페이스 + 기본 라우트 인터페이스
+    CANDS=("$DEFAULT_IF")
+    for n in $(ip -o link show up | awk -F': ' '{print $2}' | cut -d@ -f1); do
+        [ -e "/sys/devices/virtual/net/$n" ] && continue
+        [ "$n" = "$DEFAULT_IF" ] && continue
+        CANDS+=("$n")
+    done
+    # 빈 요소 제거
+    CANDS=($(printf '%s\n' "${CANDS[@]}" | awk 'NF'))
+    [ "${#CANDS[@]}" -gt 0 ] || { echo "사용 가능한 인터페이스를 찾지 못했습니다. ${ENV_FILE} 의 IFACE 에 직접 지정하세요."; exit 1; }
+    if [ "${#CANDS[@]}" -eq 1 ] || [ ! -t 0 ]; then
+        IFACE="${CANDS[0]}"
+    else
+        echo "  감시할 네트워크 인터페이스 후보 (송신 누적 / IPv4):"
+        for idx in "${!CANDS[@]}"; do
+            n="${CANDS[$idx]}"
+            tx="$(cat "/sys/class/net/$n/statistics/tx_bytes" 2>/dev/null || echo 0)"
+            ipv4="$(ip -4 -o addr show dev "$n" | awk '{print $4}' | head -n1)"
+            mark=""; [ "$n" = "$DEFAULT_IF" ] && mark=" (기본 라우트)"
+            printf '   %d) %s%s  tx=%s  ip=%s\n' "$((idx+1))" "$n" "$mark" "$(numfmt --to=iec "$tx" 2>/dev/null || echo "$tx")" "${ipv4:--}"
+        done
+        while :; do
+            read -r -p "  번호 선택 [1]: " sel; sel="${sel:-1}"
+            if [[ "$sel" =~ ^[0-9]+$ ]] && [ "$sel" -ge 1 ] && [ "$sel" -le "${#CANDS[@]}" ]; then
+                IFACE="${CANDS[$((sel-1))]}"; break
+            fi
+            echo "  1-${#CANDS[@]} 사이의 번호를 입력하세요."
+        done
+    fi
+    set_env IFACE "$IFACE"
+fi
+echo "  감시 인터페이스: $IFACE (.env 에 저장됨)"
 vnstat --add -i "$IFACE" >/dev/null 2>&1 || vnstat -u -i "$IFACE" >/dev/null 2>&1 || true
 systemctl enable --now vnstat >/dev/null 2>&1 || true
 

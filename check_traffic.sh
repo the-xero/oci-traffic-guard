@@ -25,8 +25,28 @@ AUTO_MAX="3"                 # 1회 점검당 자동 중지 최대 개수
 ARR_NAMES="sonarr radarr lidarr readarr prowlarr bazarr whisparr"
 ARR_ACTION="warn"            # warn: 경고만 / stop: *arr 컨테이너 중지
 GOTIFY_TOKEN="${GOTIFY_TOKEN:-}"
+# Gotify URL 정규화: 스킴(https://) 및 /message 엔드포인트 누락 시 자동 보정
+normalize_gotify_url() {
+    local url="${1:-}"
+    url="${url#"${url%%[![:space:]]*}"}"
+    url="${url%"${url##*[![:space:]]}"}"
+    [ -z "$url" ] && return 0
+    [[ "$url" =~ ^https?:// ]] || url="https://${url}"
+    local base="${url%%\?*}"
+    local query=""
+    if [ "$base" != "$url" ]; then
+        query="?${url#*\?}"
+    fi
+    while [[ "$base" == */ ]]; do
+        base="${base%/}"
+    done
+    [[ "$base" == */message ]] || base="${base}/message"
+    printf '%s\n' "${base}${query}"
+}
+
 # shellcheck disable=SC1090
 if [ -f "$ENV_FILE" ]; then . "$ENV_FILE"; else echo "설정 파일이 없습니다: $ENV_FILE (install.sh 를 다시 실행하세요)"; exit 2; fi
+GOTIFY_URL="$(normalize_gotify_url "$GOTIFY_URL")"
 if [ -z "$GOTIFY_URL" ] || [ -z "$CONTAINERS" ]; then echo "$ENV_FILE 에 GOTIFY_URL, CONTAINERS 를 설정하세요."; exit 2; fi
 
 log() { echo "[$(date '+%F %T')] $*"; }
@@ -39,16 +59,48 @@ notify() {
         log "GOTIFY_TOKEN 이 설정되지 않아 알림을 보낼 수 없습니다."
         return 1
     fi
+    local payload
+    payload="$(jq -n --arg t "$title" --arg m "$message" --arg p "$priority" \
+        '{title: $t, message: $m, priority: ($p | tonumber)}')"
     if ! curl -fsS --max-time 15 -X POST "$GOTIFY_URL" \
         -H "X-Gotify-Key: ${GOTIFY_TOKEN}" \
-        -F "title=${title}" -F "message=${message}" -F "priority=${priority}" >/dev/null; then
-        log "Gotify 전송 실패 (URL/토큰 확인 필요)"
+        -H "Content-Type: application/json" \
+        --data "$payload" >/dev/null; then
+        log "Gotify 전송 실패 (URL=${GOTIFY_URL}, URL/토큰 확인 필요)"
         return 1
     fi
 }
 
 if [ "${1:-}" = "--test" ]; then
-    notify "트래픽 감시 테스트" "알림 전송 테스트입니다. 인터페이스: ${IFACE:-auto}, 한도: ${LIMIT_TIB} TiB" 5
+    if [ -n "$IFACE" ]; then
+        test_iface="$IFACE"
+    else
+        detected_iface="$(ip -o route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true)"
+        test_iface="${detected_iface:+${detected_iface} (자동 감지)}"
+        test_iface="${test_iface:-자동 감지}"
+    fi
+    if [ "$AUTO_DETECT" = "true" ]; then
+        auto_info="활성 (${AUTO_MIN_MB}MB 이상, 최대 ${AUTO_MAX}개)"
+    else
+        auto_info="비활성"
+    fi
+    if [ "$ARR_ACTION" = "stop" ]; then
+        arr_info="stop (컨테이너 중지)"
+    else
+        arr_info="${ARR_ACTION} (경고만)"
+    fi
+    test_msg="알림 전송 테스트입니다.
+
+[기본 설정]
+- 호스트: ${HOST}
+- 인터페이스: ${test_iface}
+- 월간 송신 한도: ${LIMIT_TIB} TiB
+- 중지 대상 컨테이너: ${CONTAINERS}
+- 자동 탐지: ${auto_info}
+- 보호 컨테이너: ${PROTECTED:-없음}
+- *arr 감지 동작: ${arr_info}
+- Gotify URL: ${GOTIFY_URL}"
+    notify "트래픽 감시 테스트" "$test_msg" 5
     exit $?
 fi
 

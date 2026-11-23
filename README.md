@@ -45,7 +45,7 @@ sudo ./install.sh
    - 없으면 가상 인터페이스(docker0, br-*, veth*, tailscale* 등)를 뺀 후보를 보여주고 번호로 선택합니다.
      기본 라우트 인터페이스가 1번(Enter)이며, 후보가 1개이거나 비대화형이면 질문 없이 1번을 적용합니다.
    - 인터페이스를 바꾸려면 `.env` 의 `IFACE` 를 비우고 `sudo ./install.sh` 를 다시 실행하세요.
-5. 테스트 알림 전송
+5. 테스트 알림 전송 (기본 설정 요약 포함)
 
 > 비대화형 환경에서는 `sudo GOTIFY_TOKEN=xxxx ./install.sh` 처럼 토큰을 환경변수로 전달하거나,
 > 미리 `.env` 를 작성해 두세요.
@@ -61,7 +61,7 @@ sudo ./install.sh
 | `IFACE` | 감시 인터페이스. 비우면 자동 감지 | (자동) |
 | `LIMIT_TIB` | 월간 송신 한도(TiB, 정수) | `9` |
 | `CONTAINERS` | 중지할 컨테이너 이름(공백 구분) | `transmission qbittorrent jdownloader slskd` |
-| `GOTIFY_URL` | Gotify 메시지 API 주소 | 예시 URL |
+| `GOTIFY_URL` | Gotify 서버 주소 (`https://`, `/message` 생략 시 자동 보정) | (입력) |
 | `GOTIFY_TOKEN` | Gotify 앱 토큰 | (입력) |
 | `AUTO_DETECT` | 업로드 많은 컨테이너 자동 탐지 | `true` |
 | `AUTO_MIN_MB` | 점검 주기당 이 값(MB) 이상 송신 시 대상 | `500` |
@@ -80,7 +80,7 @@ sudo ./install.sh
 ## 사용 및 확인
 
 ```bash
-sudo ./check_traffic.sh --test            # 알림 전송 테스트
+sudo ./check_traffic.sh --test            # 알림 전송 테스트 (기본 설정 요약 발송)
 sudo ./check_traffic.sh                   # 수동 점검 1회
 systemctl list-timers oci-traffic.timer   # 타이머 상태
 journalctl -u oci-traffic.service -n 50   # 실행 로그
@@ -94,7 +94,7 @@ vnstat -i <IFACE> -m                      # 월간 통계 확인
 
 | 증상 | 확인 |
 |------|------|
-| 알림이 오지 않음 | `GOTIFY_URL`, `GOTIFY_TOKEN` 확인 후 `--test` 재실행 |
+| 알림이 오지 않음 / `404` 오류 | `GOTIFY_URL`(예: `https://도메인/message`), `GOTIFY_TOKEN` 확인 후 `--test` 재실행 |
 | `vnstat 데이터를 읽지 못했습니다` | 설치 직후에는 데이터가 쌓이기까지 몇 분 걸림. `vnstat --iflist` 로 인터페이스 확인 |
 | 인터페이스가 다름 | `.env` 의 `IFACE` 에 직접 지정 후 `sudo vnstat --add -i <IFACE>` |
 | 폴더 이동 후 동작 안 함 | 새 위치에서 `sudo ./install.sh` 재실행 |

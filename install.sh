@@ -25,24 +25,55 @@ echo "[3/5] 설정(.env) 준비: ${ENV_FILE}"
 chmod 600 "$ENV_FILE"
 
 # .env 값 읽기/쓰기 헬퍼
-get_env() { grep -E "^$1=" "$ENV_FILE" | head -n1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//' || true; }
+get_env() { grep -E "^$1=" "$ENV_FILE" | head -n1 | cut -d= -f2- | sed -e 's/^["'\'']//' -e 's/["'\'']$//' || true; }
 set_env() {
     local esc; esc="$(printf '%s' "$2" | sed -e 's/[\/&|]/\\&/g')"
     if grep -qE "^$1=" "$ENV_FILE"; then sed -i "s|^$1=.*|$1=\"${esc}\"|" "$ENV_FILE"
     else echo "$1=\"$2\"" >> "$ENV_FILE"; fi
 }
+# Gotify URL 정규화: 스킴(https://) 및 /message 엔드포인트 누락 시 자동 보정
+normalize_gotify_url() {
+    local url="${1:-}"
+    url="${url#"${url%%[![:space:]]*}"}"
+    url="${url%"${url##*[![:space:]]}"}"
+    [ -z "$url" ] && return 0
+    [[ "$url" =~ ^https?:// ]] || url="https://${url}"
+    local base="${url%%\?*}"
+    local query=""
+    if [ "$base" != "$url" ]; then
+        query="?${url#*\?}"
+    fi
+    while [[ "$base" == */ ]]; do
+        base="${base%/}"
+    done
+    [[ "$base" == */message ]] || base="${base}/message"
+    printf '%s\n' "${base}${query}"
+}
+
 # 비어 있는 필수값은 직접 입력받는다. $1 키, $2 안내문, $3 비밀 입력 여부
 require_value() {
     local val; val="$(get_env "$1")"
-    [ "$1" = "GOTIFY_TOKEN" ] && val="${GOTIFY_TOKEN:-$val}"
+    if [ "$1" = "GOTIFY_TOKEN" ]; then
+        val="${GOTIFY_TOKEN:-$val}"
+    elif [ "$1" = "GOTIFY_URL" ]; then
+        val="${GOTIFY_URL:-$val}"
+        # 예시 URL 이 그대로 남아 있으면 미설정으로 간주해 다시 입력받는다.
+        case "$val" in
+            *example.com*|*example.org*|*example.net*) val="" ;;
+        esac
+    fi
     if [ -z "$val" ]; then
         [ -t 0 ] || { echo "$1 가 비어 있고 대화형 입력이 불가합니다. ${ENV_FILE} 에 설정하세요."; exit 1; }
         if [ "${3:-}" = "secret" ]; then read -r -s -p "$2: " val; echo; else read -r -p "$2: " val; fi
         [ -n "$val" ] || { echo "$1 값이 비어 있습니다."; exit 1; }
     fi
+    if [ "$1" = "GOTIFY_URL" ]; then
+        val="$(normalize_gotify_url "$val")"
+        [ -n "$val" ] || { echo "$1 값이 비어 있습니다."; exit 1; }
+    fi
     set_env "$1" "$val"
 }
-require_value GOTIFY_URL "Gotify URL (예: https://gotify.example.com/message)"
+require_value GOTIFY_URL "Gotify 서버 주소 (예: https://noti.example.com)"
 require_value CONTAINERS "중지할 컨테이너 이름 (공백 구분)"
 require_value GOTIFY_TOKEN "Gotify 토큰" secret
 echo "[4/5] vnstat 인터페이스 등록 및 systemd timer 설정"

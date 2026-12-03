@@ -6,6 +6,7 @@
 # 이 컨테이너는 호스트의 트래픽을 보기 위해 network_mode: host 로 실행해야 한다.
 set -uo pipefail
 
+umask 077
 APP_DIR="/app"
 CHECK="${APP_DIR}/check_traffic.sh"
 
@@ -14,7 +15,11 @@ log() { echo "[$(date '+%F %T')] [entrypoint] $*"; }
 # docker run --env-file 은 값의 따옴표를 그대로 전달하므로 제거한다.
 unq() {
     local v="${1:-}"
-    v="${v#\"}"; v="${v%\"}"; v="${v#\'}"; v="${v%\'}"
+    if [[ "$v" == \"*\" && ${#v} -ge 2 ]]; then
+        v="${v#\"}"; v="${v%\"}"
+    elif [[ "$v" == \'*\' && ${#v} -ge 2 ]]; then
+        v="${v#\'}"; v="${v%\'}"
+    fi
     printf '%s' "$v"
 }
 
@@ -30,6 +35,8 @@ if [ -z "$IFACE" ]; then
     IFACE="$(ip -o route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
 fi
 [ -n "$IFACE" ] || { log "네트워크 인터페이스를 감지하지 못했습니다. network_mode: host 인지 확인하거나 IFACE 를 지정하세요."; exit 2; }
+# 경로 순회 및 옵션 인젝션 방지
+[[ "$IFACE" =~ ^[a-zA-Z0-9][a-zA-Z0-9._:@-]*$ ]] || { log "유효하지 않은 IFACE 이름입니다: '${IFACE}'"; exit 2; }
 if [ ! -e "/sys/class/net/${IFACE}" ]; then
     log "인터페이스 '${IFACE}' 를 찾을 수 없습니다. network_mode: host 로 실행했는지 확인하세요."
     exit 2
@@ -39,7 +46,7 @@ log "감시 인터페이스: ${IFACE}"
 
 # 필수 설정 사전 검사 (자세한 검증은 check_traffic.sh 에서 수행)
 for v in GOTIFY_URL GOTIFY_TOKEN CONTAINERS; do
-    [ -n "$(unq "${!v:-}")" ] || { log "${v} 가 설정되지 않았습니다. .env 를 확인하세요."; exit 2; }
+    [ -n "$(unq "${!v:-}")" ] || { log "${v} 가 설정되지 않았습니다. docker/.env 를 확인하세요."; exit 2; }
 done
 [ -S "${DOCKER_SOCK:-/var/run/docker.sock}" ] || log "경고: Docker 소켓이 마운트되지 않아 컨테이너를 중지할 수 없습니다."
 
@@ -56,11 +63,7 @@ if [ "$READONLY" = "true" ]; then
         log "경고: 호스트 vnstat DB 에서 '${IFACE}' 데이터를 읽지 못했습니다. 마운트 경로와 호스트 vnstat 버전(2.x)을 확인하세요."
     fi
 else
-    # 컨테이너 내장 vnstatd: root 로 실행해 볼륨 권한 문제를 피하고, 로그는 표준 출력으로 보낸다.
-    if [ -f /etc/vnstat.conf ]; then
-        sed -i -E 's/^;?[[:space:]]*(DaemonUser|DaemonGroup)[[:space:]].*/\1 ""/' /etc/vnstat.conf
-        sed -i -E 's/^;?[[:space:]]*UseLogging[[:space:]].*/UseLogging 1/' /etc/vnstat.conf
-    fi
+    # /etc/vnstat.conf 는 이미지 빌드 시 읽기 전용 호환 설정이 완료되어 있다.
     mkdir -p /var/lib/vnstat /run/vnstat
     vnstat --add -i "$IFACE" >/dev/null 2>&1 || true
     start_vnstatd

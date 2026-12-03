@@ -1,7 +1,10 @@
 .git
 .env
+**/.env
 .env.*
-!.env.example
+**/.env.*
+!docker/.env.example
+!native/.env.example
 *.md
-docker-compose.yml
-install.sh
+native
+docker/docker-compose.yml

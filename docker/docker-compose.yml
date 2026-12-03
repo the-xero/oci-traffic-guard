@@ -1,10 +1,14 @@
 # OCI 아웃바운드 트래픽 감시 (Docker Compose)
+#   cd docker
 #   cp .env.example .env   # 값 수정 후
+#   chmod 600 .env
 #   docker compose up -d --build
-# 환경 변수는 모두 같은 폴더의 .env 에서 읽습니다.
+# 환경 변수는 모두 docker/.env 에서 읽습니다.
 services:
   oci-traffic-guard:
-    build: .
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
     image: oci-traffic-guard:latest
     container_name: oci-traffic-guard
     restart: unless-stopped
@@ -13,7 +17,17 @@ services:
     network_mode: host
     # 알림 제목의 [호스트네임] 이 컨테이너 ID 가 아닌 호스트 이름으로 표시되도록 UTS 를 공유합니다.
     uts: host
-    env_file: .env
+    # 최소 권한·읽기 전용 루트 파일시스템 하드닝
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:mode=1777,noexec,nosuid,nodev,size=16m
+      - /run/vnstat:mode=0755,noexec,nosuid,nodev,size=4m
+    env_file:
+      - .env
     environment:
       TZ: ${TZ:-Asia/Seoul}
     volumes:
@@ -22,8 +36,8 @@ services:
       # 차단 상태/일일 요약 이력 보존
       - oci-traffic-state:/var/lib/oci-traffic
       # vnstat DB: 기본은 전용 볼륨(내장 vnstatd).
-      # 호스트 DB 를 읽기 전용으로 쓰려면 .env 에 VNSTAT_DB_SOURCE=/var/lib/vnstat, VNSTAT_DB_MODE=ro,
-      # VNSTAT_READONLY=true 를 설정하세요.
+      # 호스트 DB 를 읽기 전용으로 쓰려면 docker/.env 에 VNSTAT_DB_SOURCE=/var/lib/vnstat,
+      # VNSTAT_DB_MODE=ro, VNSTAT_READONLY=true 를 설정하세요.
       - ${VNSTAT_DB_SOURCE:-vnstat-db}:/var/lib/vnstat:${VNSTAT_DB_MODE:-rw}
 
 volumes:

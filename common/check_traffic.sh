@@ -6,13 +6,26 @@
 #   --test: 설정·현재 사용량 요약 알림 전송 테스트
 #   --status: 현재 사용량 요약 알림 즉시 전송
 # 실행 환경: 네이티브(Ubuntu/Debian, systemd timer) 또는 Docker 컨테이너(docker/entrypoint.sh 루프)
-#   - 네이티브: 스크립트 위치의 .env 를 읽는다.
+#   - 네이티브: native/.env (또는 루트 .env) 를 안전한 KV 파서로 읽는다.
 #   - Docker : .env 파일 없이 컨테이너 환경변수(--env-file/env_file)를 그대로 사용한다.
 set -uo pipefail
 
-# .env 는 이 스크립트가 있는 저장소 루트에서 읽는다 (심볼릭 링크 해석)
+for _p in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do
+    case ":${PATH:-}:" in *":${_p}:"*) ;; *) PATH="${PATH:+${PATH}:}${_p}" ;; esac
+done
+export PATH
+unset _p
+
+# .env 는 native/.env 를 우선 탐색하고, 없으면 하위 호환을 위해 저장소 루트 .env 를 확인한다.
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-ENV_FILE="${OCI_TRAFFIC_ENV:-${SCRIPT_DIR}/.env}"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+if [ -n "${OCI_TRAFFIC_ENV:-}" ]; then
+    ENV_FILE="$OCI_TRAFFIC_ENV"
+elif [ -f "${ROOT_DIR}/native/.env" ]; then
+    ENV_FILE="${ROOT_DIR}/native/.env"
+else
+    ENV_FILE="${ROOT_DIR}/.env"
+fi
 STATE_DIR="${OCI_TRAFFIC_STATE_DIR:-/var/lib/oci-traffic}"
 STATE_FILE="${STATE_DIR}/state"
 DOCKER_SOCK="${DOCKER_SOCK:-/var/run/docker.sock}"
@@ -36,10 +49,14 @@ HOST_NAME="${HOST_NAME:-}"                 # 알림 제목의 호스트명 (비�
 SELF_CONTAINER="${SELF_CONTAINER:-oci-traffic-guard}"  # Docker 로 실행 중인 이 도구 자신 (항상 보호)
 SAMPLE_METHOD="${SAMPLE_METHOD:-auto}"     # 컨테이너 송신량 수집: auto / proc / api
 
-# 쉘 변수 값 양끝의 따옴표를 제거한다. (docker run --env-file 은 따옴표를 그대로 전달함)
+# 쉘 변수 값 양끝의 따옴표 1쌍을 제거한다. (docker run --env-file 은 따옴표를 그대로 전달함)
 strip_quotes() {
     local v="${1:-}"
-    v="${v#\"}"; v="${v%\"}"; v="${v#\'}"; v="${v%\'}"
+    if [[ "$v" == \"*\" && ${#v} -ge 2 ]]; then
+        v="${v#\"}"; v="${v%\"}"
+    elif [[ "$v" == \'*\' && ${#v} -ge 2 ]]; then
+        v="${v#\'}"; v="${v%\'}"
+    fi
     printf '%s' "$v"
 }
 
@@ -50,12 +67,49 @@ in_list() {
     for item in $2; do [ "$item" = "$1" ] && return 0; done
     return 1
 }
-# Gotify URL 정규화: 스킴(https://) 및 /message 엔드포인트 누락 시 자동 보정
+
+# source(.) 대신 사용하는 안전한 KEY=VALUE 파서: 셸 명령 확장·임의 실행을 차단한다.
+# $1 파일 경로, $2 모드(env|state)
+load_kv_file() {
+    local file="$1" mode="$2" allowed line key val
+    [ -r "$file" ] || return 0
+    if [ "$mode" = "env" ]; then
+        allowed="IFACE LIMIT_TIB CONTAINERS GOTIFY_URL GOTIFY_TOKEN PROTECTED AUTO_DETECT AUTO_MIN_MB AUTO_MAX ARR_NAMES ARR_ACTION DAILY_REPORT_HOUR HOST_NAME SELF_CONTAINER SAMPLE_METHOD"
+    else
+        allowed="BLOCKED_MONTH STOPPED LAST_REPORT_DATE"
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [ -z "$line" ] && continue
+        [[ "$line" == \#* ]] && continue
+        if [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+            key="${BASH_REMATCH[1]}"
+            val="${BASH_REMATCH[2]}"
+            in_list "$key" "$allowed" || continue
+            val="${val#"${val%%[![:space:]]*}"}"
+            val="${val%"${val##*[![:space:]]}"}"
+            val="$(strip_quotes "$val")"
+            printf -v "$key" '%s' "$val"
+        fi
+    done < "$file"
+}
+
+# Gotify URL 정규화: 비HTTP 스킴/공백/제어문자를 거부하고 https:// 및 /message 를 보정한다.
 normalize_gotify_url() {
     local url="${1:-}"
     url="${url#"${url%%[![:space:]]*}"}"
     url="${url%"${url##*[![:space:]]}"}"
     [ -z "$url" ] && return 0
+    # 공백이나 제어문자 포함 시 거부
+    if [[ "$url" =~ [[:space:][:cntrl:]] ]]; then
+        return 1
+    fi
+    # 명시된 스킴이 http/https 가 아니면 거부 (file:// 등 차단)
+    if [[ "$url" =~ ^[a-zA-Z][a-zA-Z0-9+.-]*:// ]] && [[ ! "$url" =~ ^https?:// ]]; then
+        return 1
+    fi
     [[ "$url" =~ ^https?:// ]] || url="https://${url}"
     local base="${url%%\?*}"
     local query=""
@@ -66,14 +120,21 @@ normalize_gotify_url() {
         base="${base%/}"
     done
     [[ "$base" == */message ]] || base="${base}/message"
-    printf '%s\n' "${base}${query}"
+    local final="${base}${query}"
+    [[ "$final" =~ ^https?://[^[:space:]]+$ ]] || return 1
+    printf '%s\n' "$final"
 }
 
-# shellcheck disable=SC1090
+# 인터페이스 이름 유효성 검증 (경로 순회 및 '-' 옵션 인젝션 차단)
+validate_iface() {
+    local iface="${1:-}"
+    [[ "$iface" =~ ^[a-zA-Z0-9][a-zA-Z0-9._:@-]*$ ]]
+}
+
 if [ -f "$ENV_FILE" ]; then
-    . "$ENV_FILE"
+    load_kv_file "$ENV_FILE" env
 elif [ -z "${GOTIFY_URL:-}" ]; then
-    echo "설정이 없습니다: ${ENV_FILE} 파일도 없고 GOTIFY_URL 환경변수도 없습니다. (네이티브: install.sh 실행 / Docker: --env-file 지정)"
+    echo "설정이 없습니다: ${ENV_FILE} 파일도 없고 GOTIFY_URL 환경변수도 없습니다. (네이티브: native/install.sh 실행 / Docker: --env-file 지정)"
     exit 2
 fi
 for _v in IFACE LIMIT_TIB CONTAINERS GOTIFY_URL GOTIFY_TOKEN PROTECTED AUTO_DETECT AUTO_MIN_MB AUTO_MAX \
@@ -81,8 +142,19 @@ for _v in IFACE LIMIT_TIB CONTAINERS GOTIFY_URL GOTIFY_TOKEN PROTECTED AUTO_DETE
     printf -v "$_v" '%s' "$(strip_quotes "${!_v}")"
 done
 unset _v
-GOTIFY_URL="$(normalize_gotify_url "$GOTIFY_URL")"
+
+if [ -n "$GOTIFY_URL" ]; then
+    if ! GOTIFY_URL="$(normalize_gotify_url "$GOTIFY_URL")"; then
+        echo "유효하지 않은 GOTIFY_URL 입니다. (http:// 또는 https:// 주소만 허용됩니다)"
+        exit 2
+    fi
+fi
 if [ -z "$GOTIFY_URL" ] || [ -z "$CONTAINERS" ]; then echo "GOTIFY_URL, CONTAINERS 를 .env(또는 환경변수)에 설정하세요."; exit 2; fi
+if [ -n "$IFACE" ] && ! validate_iface "$IFACE"; then
+    echo "유효하지 않은 IFACE 이름입니다: '${IFACE}'"
+    exit 2
+fi
+
 # 숫자 설정 검증: 비정상 값이면 산술 연산 오류로 오동작하므로 시작 시 거부한다.
 for _v in LIMIT_TIB AUTO_MIN_MB AUTO_MAX; do
     [[ "${!_v}" =~ ^[0-9]+$ ]] || { echo "${_v} 는 0 이상의 정수여야 합니다. (현재: '${!_v}')"; exit 2; }
@@ -121,14 +193,36 @@ detect_iface() {
 acquire_lock() {
     command -v flock >/dev/null 2>&1 || return 0
     mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+    chmod 700 "$STATE_DIR" 2>/dev/null || true
     exec 9>"${STATE_DIR}/lock"
     flock -n 9 || { log "이미 다른 점검이 실행 중이라 건너뜁니다."; exit 0; }
+}
+
+# state 파일을 안전한 권한(600)과 원자적 교체로 저장한다.
+sanitize_state_val() {
+    local v="${1:-}"
+    v="${v//$'\r'/}"
+    v="${v//$'\n'/}"
+    v="${v//\"/}"
+    printf '%s' "$v"
+}
+save_state() {
+    local bm st lr tmp
+    bm="$(sanitize_state_val "${1:-}")"
+    st="$(sanitize_state_val "${2:-}")"
+    lr="$(sanitize_state_val "${3:-}")"
+    tmp="${STATE_FILE}.tmp.$$"
+    (
+        umask 077
+        printf 'BLOCKED_MONTH="%s"\nSTOPPED="%s"\nLAST_REPORT_DATE="%s"\n' "$bm" "$st" "$lr" > "$tmp"
+    ) && chmod 600 "$tmp" 2>/dev/null && mv -f "$tmp" "$STATE_FILE"
 }
 
 # vnstat 2.x JSON 에서 이번 달 누적 송신 바이트를 조회한다.
 get_monthly_tx_bytes() {
     local iface="${1:-}" val
     [ -n "$iface" ] || return 0
+    validate_iface "$iface" || return 0
     val="$(vnstat -i "$iface" --json m 2>/dev/null | jq -r --argjson y "$(date +%Y)" --argjson m "$((10#$(date +%m)))" \
         '[.interfaces[0].traffic.month[]? | select(.date.year==$y and .date.month==$m) | .tx] | add // 0' 2>/dev/null || true)"
     if [[ "$val" =~ ^[0-9]+$ ]]; then
@@ -178,6 +272,7 @@ build_usage_summary() {
 }
 
 # Gotify 전송: 제목은 항상 "[호스트네임] 제목"
+# 보안: X-Gotify-Key 헤더를 stdin(-K -)으로 전달해 프로세스 목록(ps)에 토큰이 노출되지 않게 한다.
 # $1 제목, $2 본문, $3 우선순위
 notify() {
     local title="[${HOST}] $1" message="$2" priority="${3:-5}"
@@ -185,13 +280,20 @@ notify() {
         log "GOTIFY_TOKEN 이 설정되지 않아 알림을 보낼 수 없습니다."
         return 1
     fi
-    local payload
+    if [[ "$GOTIFY_TOKEN" == *$'\n'* || "$GOTIFY_TOKEN" == *$'\r'* ]]; then
+        log "GOTIFY_TOKEN 에 유효하지 않은 줄바꿈 문자가 포함되어 있습니다."
+        return 1
+    fi
+    local payload esc_token
     payload="$(jq -n --arg t "$title" --arg m "$message" --arg p "$priority" \
         '{title: $t, message: $m, priority: ($p | tonumber)}')"
-    if ! curl -fsS --max-time 15 -X POST "$GOTIFY_URL" \
-        -H "X-Gotify-Key: ${GOTIFY_TOKEN}" \
-        -H "Content-Type: application/json" \
-        --data "$payload" >/dev/null; then
+    esc_token="${GOTIFY_TOKEN//\\/\\\\}"
+    esc_token="${esc_token//\"/\\\"}"
+    if ! printf 'header = "X-Gotify-Key: %s"\n' "$esc_token" | \
+        curl -fsS --max-time 15 --proto =http,https -X POST "$GOTIFY_URL" \
+            -K - \
+            -H "Content-Type: application/json" \
+            --data "$payload" >/dev/null; then
         log "Gotify 전송 실패 (URL=${GOTIFY_URL}, URL/토큰 확인 필요)"
         return 1
     fi
@@ -201,13 +303,15 @@ if [ "${1:-}" = "--test" ]; then
     NOW_MONTH="$(date +%Y-%m)"
     LIMIT_BYTES=$((LIMIT_TIB * 1099511627776))
     BLOCKED_MONTH=""; STOPPED=""; LAST_REPORT_DATE=""
-    # shellcheck disable=SC1090
-    [ -r "$STATE_FILE" ] && . "$STATE_FILE"
+    load_kv_file "$STATE_FILE" state
     if [ -n "$IFACE" ]; then
         test_iface="$IFACE"
         query_iface="$IFACE"
     else
         detected_iface="$(detect_iface)"
+        if [ -n "$detected_iface" ] && ! validate_iface "$detected_iface"; then
+            detected_iface=""
+        fi
         query_iface="$detected_iface"
         test_iface="${detected_iface:+${detected_iface} (자동 감지)}"
         test_iface="${test_iface:-자동 감지}"
@@ -263,13 +367,13 @@ if [ -z "$IFACE" ]; then
     IFACE="$(detect_iface)"
 fi
 [ -z "$IFACE" ] && { log "네트워크 인터페이스를 감지하지 못했습니다."; exit 2; }
+validate_iface "$IFACE" || { log "감지된 인터페이스 이름이 유효하지 않습니다: '${IFACE}'"; exit 2; }
 
 mkdir -p "$STATE_DIR"
+chmod 700 "$STATE_DIR" 2>/dev/null || true
 acquire_lock
 BLOCKED_MONTH=""; STOPPED=""; LAST_REPORT_DATE=""
-# shellcheck disable=SC1090
-[ -f "$STATE_FILE" ] && . "$STATE_FILE"
-save_state() { printf 'BLOCKED_MONTH="%s"\nSTOPPED="%s"\nLAST_REPORT_DATE="%s"\n' "$1" "$2" "$3" > "$STATE_FILE"; }
+load_kv_file "$STATE_FILE" state
 
 NOW_MONTH="$(date +%Y-%m)"
 
@@ -277,7 +381,7 @@ NOW_MONTH="$(date +%Y-%m)"
 if [ -n "$BLOCKED_MONTH" ] && [ "$BLOCKED_MONTH" != "$NOW_MONTH" ]; then
     started=""
     for c in $STOPPED; do
-        docker start "$c" >/dev/null 2>&1 && started="$started $c"
+        docker start -- "$c" >/dev/null 2>&1 && started="$started $c"
     done
     BLOCKED_MONTH=""
     STOPPED=""
@@ -287,11 +391,11 @@ fi
 
 
 # 컨테이너 누적 송신 바이트 조회 (방식 1): /proc/<pid>/net/dev 의 lo 를 뺀 TX 합계.
-# 호스트 PID 네임스페이스가 보여야 하므로 네이티브 또는 pid: host 환경에서만 사용한다.
+# 선행 공백 유무에 관계없이 인터페이스 이름과 TX 바이트(10번째 필드)를 정확히 파싱한다.
 tx_via_proc() {
     local pid="$1"
     [ -r "/proc/${pid}/net/dev" ] || return 1
-    awk -F'[: ]+' 'NR>2 && $2!="lo"{s+=$11} END{print s+0}' "/proc/${pid}/net/dev"
+    awk 'NR>2 { sub(/^[ \t]+/, ""); split($0, a, /[: \t]+/); if (a[1] != "lo") s += a[10] } END { print s+0 }' "/proc/${pid}/net/dev"
 }
 
 # 컨테이너 누적 송신 바이트 조회 (방식 2): Docker Engine API stats (일반 Docker 컨테이너 내부에서 사용)
@@ -320,10 +424,10 @@ prefer_proc_sampling() {
 sample_container_tx() {
     local id name pid mode bytes
     for id in $(docker ps -q 2>/dev/null); do
-        mode="$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$id" 2>/dev/null)"
+        mode="$(docker inspect -f '{{.HostConfig.NetworkMode}}' -- "$id" 2>/dev/null)"
         [ "$mode" = "host" ] && continue
-        name="$(docker inspect -f '{{.Name}}' "$id" 2>/dev/null)"; name="${name#/}"
-        pid="$(docker inspect -f '{{.State.Pid}}' "$id" 2>/dev/null)"
+        name="$(docker inspect -f '{{.Name}}' -- "$id" 2>/dev/null)"; name="${name#/}"
+        pid="$(docker inspect -f '{{.State.Pid}}' -- "$id" 2>/dev/null)"
         bytes=""
         if prefer_proc_sampling; then
             bytes="$(tx_via_proc "$pid")" || bytes="$(tx_via_api "$id")" || bytes=""
@@ -343,7 +447,7 @@ if command -v docker >/dev/null 2>&1; then
     if [ -s "$TX_PREV_FILE" ]; then
         DELTAS="$(awk 'NR==FNR{p[$1]=$2; next} {d=($2>=p[$1])?$2-p[$1]:$2; if(!($1 in p)) d=0; print $1, d}' "$TX_PREV_FILE" <(echo "$CUR_SAMPLE"))"
     fi
-    echo "$CUR_SAMPLE" > "$TX_PREV_FILE"
+    (umask 077 && printf '%s\n' "$CUR_SAMPLE" > "$TX_PREV_FILE")
 fi
 
 # 이번 달 송신 바이트 (vnstat 2.x JSON)
@@ -363,7 +467,7 @@ if [ "$TX_BYTES" -gt "$LIMIT_BYTES" ]; then
     # ---- 한도 초과: 컨테이너 중지 ----
     RUNNING="$(docker ps --format '{{.Names}}' 2>/dev/null || true)"
     newly_stopped=""; not_found=""; auto_stopped=""; arr_found=""; arr_stopped=""
-    stop_container() { docker stop "$1" >/dev/null 2>&1; }
+    stop_container() { docker stop -- "$1" >/dev/null 2>&1; }
 
     # 1) 지정 목록
     for c in $CONTAINERS; do

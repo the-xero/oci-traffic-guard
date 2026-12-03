@@ -8,12 +8,42 @@ set -euo pipefail
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_FILE="${SRC_DIR}/.env"
 
-echo "[1/5] 필수 패키지 확인 (vnstat, jq, curl)"
+# ---- 제거 모드: sudo ./install.sh --uninstall ----
+if [ "${1:-}" = "--uninstall" ]; then
+    systemctl disable --now oci-traffic.timer >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/oci-traffic.service /etc/systemd/system/oci-traffic.timer
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    echo "timer/service 를 제거했습니다. (.env 와 상태 폴더 /var/lib/oci-traffic 는 유지됩니다)"
+    echo "상태까지 삭제하려면: sudo rm -rf /var/lib/oci-traffic"
+    exit 0
+fi
+
+echo "[1/5] 환경 확인 및 필수 패키지 설치 (vnstat, jq, curl, iproute2)"
+# Ubuntu/Debian 계열(apt)만 지원한다.
+if [ -r /etc/os-release ]; then
+    # shellcheck disable=SC1091
+    . /etc/os-release
+fi
+case " ${ID:-} ${ID_LIKE:-} " in
+    *" ubuntu "*|*" debian "*) ;;
+    *) echo "지원하지 않는 OS 입니다 (${PRETTY_NAME:-unknown}). Ubuntu/Debian 에서 실행하거나 Docker 방식을 사용하세요."; exit 1 ;;
+esac
+command -v apt-get >/dev/null || { echo "apt-get 을 찾을 수 없습니다."; exit 1; }
+command -v systemctl >/dev/null && [ -d /run/systemd/system ] || { echo "systemd 환경이 아닙니다. Docker 방식을 사용하세요."; exit 1; }
+
+# 명령 -> 패키지 매핑 (최소 설치 Debian 에는 ip/curl/jq 가 없을 수 있다)
 missing=""
-for p in vnstat jq curl; do command -v "$p" >/dev/null || missing="$missing $p"; done
+for pair in vnstat:vnstat jq:jq curl:curl ip:iproute2 flock:util-linux; do
+    command -v "${pair%%:*}" >/dev/null || missing="$missing ${pair##*:}"
+done
 if [ -n "$missing" ]; then
+    echo "  설치할 패키지:${missing}"
+    export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq && apt-get install -y -qq $missing
 fi
+# vnstat 2.x 필요 (JSON 출력). Ubuntu 18.04/Debian 10 의 1.x 는 지원하지 않는다.
+vn_major="$(vnstat --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n1 | cut -d. -f1)"
+[ "${vn_major:-0}" -ge 2 ] || { echo "vnstat 2.x 이상이 필요합니다. (현재: $(vnstat --version 2>&1 | head -n1)) 배포판을 업그레이드하거나 Docker 방식을 사용하세요."; exit 1; }
 command -v docker >/dev/null || echo "  경고: docker 가 없어 컨테이너 중지는 건너뜁니다."
 
 echo "[2/5] 스크립트 실행 권한 설정 (저장소의 스크립트를 그대로 사용)"
@@ -119,6 +149,8 @@ systemctl enable --now vnstat >/dev/null 2>&1 || true
 cat > /etc/systemd/system/oci-traffic.service <<EOF
 [Unit]
 Description=OCI outbound traffic check
+After=network-online.target vnstat.service
+Wants=vnstat.service
 
 [Service]
 Type=oneshot

@@ -5,6 +5,9 @@
 # 사용법: check_traffic.sh [--test|--status]
 #   --test: 설정·현재 사용량 요약 알림 전송 테스트
 #   --status: 현재 사용량 요약 알림 즉시 전송
+# 실행 환경: 네이티브(Ubuntu/Debian, systemd timer) 또는 Docker 컨테이너(docker/entrypoint.sh 루프)
+#   - 네이티브: 스크립트 위치의 .env 를 읽는다.
+#   - Docker : .env 파일 없이 컨테이너 환경변수(--env-file/env_file)를 그대로 사용한다.
 set -uo pipefail
 
 # .env 는 이 스크립트가 있는 저장소 루트에서 읽는다 (심볼릭 링크 해석)
@@ -12,22 +15,41 @@ SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 ENV_FILE="${OCI_TRAFFIC_ENV:-${SCRIPT_DIR}/.env}"
 STATE_DIR="${OCI_TRAFFIC_STATE_DIR:-/var/lib/oci-traffic}"
 STATE_FILE="${STATE_DIR}/state"
-HOST="$(hostname)"
+DOCKER_SOCK="${DOCKER_SOCK:-/var/run/docker.sock}"
 
-# 설정 로드 (.env 필수: CONTAINERS, GOTIFY_URL, GOTIFY_TOKEN)
-IFACE=""
-LIMIT_TIB="9"
-CONTAINERS=""
-GOTIFY_URL=""
-# 선택 설정 (.env 에서 덮어씀)
-PROTECTED=""                 # 자동 탐지 시 절대 중지하지 않을 컨테이너
-AUTO_DETECT="true"           # 한도 초과 시 업로드 많은 컨테이너 자동 탐지
-AUTO_MIN_MB="500"            # 점검 주기 동안 이 값(MB) 이상 송신한 컨테이너만 대상
-AUTO_MAX="3"                 # 1회 점검당 자동 중지 최대 개수
-ARR_NAMES="sonarr radarr lidarr readarr prowlarr bazarr whisparr"
-ARR_ACTION="warn"            # warn: 경고만 / stop: *arr 컨테이너 중지
-DAILY_REPORT_HOUR="09"       # 자동 실행 시 일일 사용량 요약 알림 시각 (0-23, 비우면 끔)
+# 설정 기본값: 이미 환경변수로 주입된 값(Docker)을 덮어쓰지 않도록 ${VAR:-기본값} 형태로 둔다.
+# (.env 필수: CONTAINERS, GOTIFY_URL, GOTIFY_TOKEN)
+IFACE="${IFACE:-}"
+LIMIT_TIB="${LIMIT_TIB:-9}"
+CONTAINERS="${CONTAINERS:-}"
+GOTIFY_URL="${GOTIFY_URL:-}"
 GOTIFY_TOKEN="${GOTIFY_TOKEN:-}"
+# 선택 설정 (.env 에서 덮어씀)
+PROTECTED="${PROTECTED:-}"                 # 자동 탐지 시 절대 중지하지 않을 컨테이너
+AUTO_DETECT="${AUTO_DETECT:-true}"         # 한도 초과 시 업로드 많은 컨테이너 자동 탐지
+AUTO_MIN_MB="${AUTO_MIN_MB:-500}"          # 점검 주기 동안 이 값(MB) 이상 송신한 컨테이너만 대상
+AUTO_MAX="${AUTO_MAX:-3}"                  # 1회 점검당 자동 중지 최대 개수
+ARR_NAMES="${ARR_NAMES:-sonarr radarr lidarr readarr prowlarr bazarr whisparr}"
+ARR_ACTION="${ARR_ACTION:-warn}"           # warn: 경고만 / stop: *arr 컨테이너 중지
+DAILY_REPORT_HOUR="${DAILY_REPORT_HOUR-09}" # 자동 실행 시 일일 요약 알림 시각 (0-23, 비우면 끔)
+HOST_NAME="${HOST_NAME:-}"                 # 알림 제목의 호스트명 (비우면 hostname)
+SELF_CONTAINER="${SELF_CONTAINER:-oci-traffic-guard}"  # Docker 로 실행 중인 이 도구 자신 (항상 보호)
+SAMPLE_METHOD="${SAMPLE_METHOD:-auto}"     # 컨테이너 송신량 수집: auto / proc / api
+
+# 쉘 변수 값 양끝의 따옴표를 제거한다. (docker run --env-file 은 따옴표를 그대로 전달함)
+strip_quotes() {
+    local v="${1:-}"
+    v="${v#\"}"; v="${v%\"}"; v="${v#\'}"; v="${v%\'}"
+    printf '%s' "$v"
+}
+
+# 목록(공백 구분)에 이름이 정확히 포함되는지 확인한다. (부분 일치 방지)
+# $1 찾을 이름, $2 목록
+in_list() {
+    local item
+    for item in $2; do [ "$item" = "$1" ] && return 0; done
+    return 1
+}
 # Gotify URL 정규화: 스킴(https://) 및 /message 엔드포인트 누락 시 자동 보정
 normalize_gotify_url() {
     local url="${1:-}"
@@ -48,9 +70,28 @@ normalize_gotify_url() {
 }
 
 # shellcheck disable=SC1090
-if [ -f "$ENV_FILE" ]; then . "$ENV_FILE"; else echo "설정 파일이 없습니다: $ENV_FILE (install.sh 를 다시 실행하세요)"; exit 2; fi
+if [ -f "$ENV_FILE" ]; then
+    . "$ENV_FILE"
+elif [ -z "${GOTIFY_URL:-}" ]; then
+    echo "설정이 없습니다: ${ENV_FILE} 파일도 없고 GOTIFY_URL 환경변수도 없습니다. (네이티브: install.sh 실행 / Docker: --env-file 지정)"
+    exit 2
+fi
+for _v in IFACE LIMIT_TIB CONTAINERS GOTIFY_URL GOTIFY_TOKEN PROTECTED AUTO_DETECT AUTO_MIN_MB AUTO_MAX \
+          ARR_NAMES ARR_ACTION DAILY_REPORT_HOUR HOST_NAME SELF_CONTAINER SAMPLE_METHOD; do
+    printf -v "$_v" '%s' "$(strip_quotes "${!_v}")"
+done
+unset _v
 GOTIFY_URL="$(normalize_gotify_url "$GOTIFY_URL")"
-if [ -z "$GOTIFY_URL" ] || [ -z "$CONTAINERS" ]; then echo "$ENV_FILE 에 GOTIFY_URL, CONTAINERS 를 설정하세요."; exit 2; fi
+if [ -z "$GOTIFY_URL" ] || [ -z "$CONTAINERS" ]; then echo "GOTIFY_URL, CONTAINERS 를 .env(또는 환경변수)에 설정하세요."; exit 2; fi
+# 숫자 설정 검증: 비정상 값이면 산술 연산 오류로 오동작하므로 시작 시 거부한다.
+for _v in LIMIT_TIB AUTO_MIN_MB AUTO_MAX; do
+    [[ "${!_v}" =~ ^[0-9]+$ ]] || { echo "${_v} 는 0 이상의 정수여야 합니다. (현재: '${!_v}')"; exit 2; }
+done
+unset _v
+[ "$LIMIT_TIB" -gt 0 ] || { echo "LIMIT_TIB 는 1 이상이어야 합니다."; exit 2; }
+
+# 알림 제목용 호스트명: HOST_NAME > hostname > /etc/hostname (최소 Debian 에는 hostname 명령이 없을 수 있음)
+HOST="${HOST_NAME:-$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo unknown)}"
 
 log() { echo "[$(date '+%F %T')] $*"; }
 
@@ -74,6 +115,14 @@ calc_pct() {
 # 기본 라우트 네트워크 인터페이스를 탐지한다.
 detect_iface() {
     ip -o route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true
+}
+
+# 이 도구가 중복 실행되지 않도록 잠근다. (systemd timer 지연·수동 실행과 겹침 방지)
+acquire_lock() {
+    command -v flock >/dev/null 2>&1 || return 0
+    mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+    exec 9>"${STATE_DIR}/lock"
+    flock -n 9 || { log "이미 다른 점검이 실행 중이라 건너뜁니다."; exit 0; }
 }
 
 # vnstat 2.x JSON 에서 이번 달 누적 송신 바이트를 조회한다.
@@ -205,7 +254,7 @@ FORCE_REPORT="false"
 [ "${1:-}" = "--status" ] && FORCE_REPORT="true"
 IS_MANUAL="false"
 # 터미널 직접 실행(systemd 실행 제외) 또는 --status 지정 시 수동 실행으로 간주
-if [ "$FORCE_REPORT" = "true" ] || { [ -t 1 ] && [ -z "${INVOCATION_ID:-}" ]; }; then
+if [ "$FORCE_REPORT" = "true" ] || { [ -t 1 ] && [ -z "${INVOCATION_ID:-}" ] && [ -z "${OCI_TRAFFIC_AUTO:-}" ]; }; then
     IS_MANUAL="true"
 fi
 
@@ -216,6 +265,7 @@ fi
 [ -z "$IFACE" ] && { log "네트워크 인터페이스를 감지하지 못했습니다."; exit 2; }
 
 mkdir -p "$STATE_DIR"
+acquire_lock
 BLOCKED_MONTH=""; STOPPED=""; LAST_REPORT_DATE=""
 # shellcheck disable=SC1090
 [ -f "$STATE_FILE" ] && . "$STATE_FILE"
@@ -236,17 +286,52 @@ if [ -n "$BLOCKED_MONTH" ] && [ "$BLOCKED_MONTH" != "$NOW_MONTH" ]; then
 fi
 
 
+# 컨테이너 누적 송신 바이트 조회 (방식 1): /proc/<pid>/net/dev 의 lo 를 뺀 TX 합계.
+# 호스트 PID 네임스페이스가 보여야 하므로 네이티브 또는 pid: host 환경에서만 사용한다.
+tx_via_proc() {
+    local pid="$1"
+    [ -r "/proc/${pid}/net/dev" ] || return 1
+    awk -F'[: ]+' 'NR>2 && $2!="lo"{s+=$11} END{print s+0}' "/proc/${pid}/net/dev"
+}
+
+# 컨테이너 누적 송신 바이트 조회 (방식 2): Docker Engine API stats (일반 Docker 컨테이너 내부에서 사용)
+tx_via_api() {
+    local id="$1" val
+    [ -S "$DOCKER_SOCK" ] || return 1
+    val="$(curl -fsS --max-time 10 --unix-socket "$DOCKER_SOCK" \
+        "http://localhost/containers/${id}/stats?stream=false&one-shot=true" 2>/dev/null \
+        | jq -r '[.networks[]?.tx_bytes] | add // 0' 2>/dev/null)"
+    [[ "$val" =~ ^[0-9]+$ ]] || return 1
+    printf '%s\n' "$val"
+}
+
+# 방식 선택: auto 는 Docker 컨테이너 내부(/.dockerenv)이면 api, 아니면 proc 을 우선 사용한다.
+# (컨테이너 안에서 pid: host 없이 /proc/<호스트 pid> 를 읽으면 엉뚱한 프로세스를 가리키므로 api 사용)
+prefer_proc_sampling() {
+    case "$SAMPLE_METHOD" in
+        proc) return 0 ;;
+        api) return 1 ;;
+    esac
+    [ -f /.dockerenv ] && [ -z "${OCI_PID_HOST:-}" ] && return 1
+    return 0
+}
+
 # 컨테이너별 누적 송신 바이트 샘플링: "이름 바이트" (호스트 네트워크 컨테이너는 제외)
-# /proc/<pid>/net/dev 의 lo 를 뺀 TX 합계이므로 docker stats 보다 정확하다.
 sample_container_tx() {
-    local id name pid mode
+    local id name pid mode bytes
     for id in $(docker ps -q 2>/dev/null); do
         mode="$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$id" 2>/dev/null)"
         [ "$mode" = "host" ] && continue
         name="$(docker inspect -f '{{.Name}}' "$id" 2>/dev/null)"; name="${name#/}"
         pid="$(docker inspect -f '{{.State.Pid}}' "$id" 2>/dev/null)"
-        [ -r "/proc/${pid}/net/dev" ] || continue
-        awk -v n="$name" -F'[: ]+' 'NR>2 && $2!="lo"{s+=$11} END{print n, s+0}' "/proc/${pid}/net/dev"
+        bytes=""
+        if prefer_proc_sampling; then
+            bytes="$(tx_via_proc "$pid")" || bytes="$(tx_via_api "$id")" || bytes=""
+        else
+            bytes="$(tx_via_api "$id")" || bytes=""
+        fi
+        [[ "$bytes" =~ ^[0-9]+$ ]] || continue
+        printf '%s %s\n' "$name" "$bytes"
     done
 }
 
@@ -255,7 +340,7 @@ CUR_SAMPLE=""; DELTAS=""
 if command -v docker >/dev/null 2>&1; then
     CUR_SAMPLE="$(sample_container_tx)"
     # 이전 샘플 대비 증가분 계산 (컨테이너 재시작으로 값이 줄면 현재값을 증가분으로 간주)
-    if [ -f "$TX_PREV_FILE" ]; then
+    if [ -s "$TX_PREV_FILE" ]; then
         DELTAS="$(awk 'NR==FNR{p[$1]=$2; next} {d=($2>=p[$1])?$2-p[$1]:$2; if(!($1 in p)) d=0; print $1, d}' "$TX_PREV_FILE" <(echo "$CUR_SAMPLE"))"
     fi
     echo "$CUR_SAMPLE" > "$TX_PREV_FILE"
@@ -282,7 +367,9 @@ if [ "$TX_BYTES" -gt "$LIMIT_BYTES" ]; then
 
     # 1) 지정 목록
     for c in $CONTAINERS; do
-        if grep -qx "$c" <<<"$RUNNING"; then
+        # 이 도구 자신은 목록에 실수로 있어도 중지하지 않는다.
+        [ "$c" = "$SELF_CONTAINER" ] && continue
+        if grep -qxF -- "$c" <<<"$RUNNING"; then
             stop_container "$c" && newly_stopped="$newly_stopped $c"
         else
             not_found="$not_found $c"
@@ -297,9 +384,9 @@ if [ "$TX_BYTES" -gt "$LIMIT_BYTES" ]; then
             [[ "$delta" =~ ^[0-9]+$ ]] || continue
             [ "$n" -ge "$AUTO_MAX" ] && break
             [ "$delta" -lt "$min_bytes" ] && break
-            grep -qwF -- "$name" <<<"$PROTECTED $newly_stopped" && continue
+            in_list "$name" "$PROTECTED $SELF_CONTAINER $newly_stopped" && continue
             # *arr 는 아래에서 별도 정책으로 처리
-            for a in $ARR_NAMES; do [[ "$name" == *"$a"* ]] && continue 2; done
+            for a in $ARR_NAMES; do [[ "${name,,}" == *"$a"* ]] && continue 2; done
             if stop_container "$name"; then
                 delta_fmt="$(format_bytes "$delta")"
                 auto_stopped="$auto_stopped ${name}(${delta_fmt})"
@@ -313,7 +400,7 @@ if [ "$TX_BYTES" -gt "$LIMIT_BYTES" ]; then
         for a in $ARR_NAMES; do
             if [[ "${name,,}" == *"$a"* || "${image,,}" == *"$a"* ]]; then
                 arr_found="$arr_found $name"
-                if [ "$ARR_ACTION" = "stop" ] && grep -qwF -- "$name" <<<"$PROTECTED"; then :
+                if [ "$ARR_ACTION" = "stop" ] && in_list "$name" "$PROTECTED $SELF_CONTAINER"; then :
                 elif [ "$ARR_ACTION" = "stop" ] && stop_container "$name"; then
                     arr_stopped="$arr_stopped $name"; newly_stopped="$newly_stopped $name"
                 fi

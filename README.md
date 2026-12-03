@@ -1,33 +1,191 @@
-# oci-limit
+# oci-traffic-guard
 
-Oracle Cloud(우분투) 인스턴스의 **월간 아웃바운드(송신) 트래픽**을 감시하다가 한도(기본 9 TiB)를 넘으면
-지정한 다운로더 컨테이너를 중지하고 Gotify 로 알림을 보내는 스크립트입니다.
+Oracle Cloud 프리티어 인스턴스(Ubuntu/Debian)의 **월간 아웃바운드(송신) 트래픽**을 감시하다가 한도(기본 9 TiB)를 넘으면
+업로드가 많은 컨테이너를 중지하고 [Gotify](https://gotify.net)로 알림을 보내는 도구입니다.
+목표는 OCI 프리티어 월 10 TiB 송신 한도를 넘기지 않는 것입니다.
+
+두 가지 방식으로 운영할 수 있으며, 설정은 모두 같은 `.env` 형식을 사용합니다.
+
+| | 방법 1. Docker | 방법 2. 네이티브 |
+|---|---|---|
+| 실행 방식 | 컨테이너 1개 (내부 루프, 기본 300초) | systemd timer (5분) |
+| vnstat | 컨테이너 내장 `vnstatd` (또는 호스트 DB 읽기 전용) | 호스트에 설치 (`install.sh` 가 설치) |
+| 설치 | `docker compose up -d --build` 또는 `docker run` | `sudo ./install.sh` |
+| 설정 파일 | 저장소 루트 `.env` | 저장소 루트 `.env` |
+| 대화형 입력 | 없음 (`.env` 에 미리 작성) | 비어 있는 필수값·인터페이스 선택을 대화형 입력 |
+| 지원 OS | Docker 가 설치된 Linux (amd64/arm64) | Ubuntu 20.04+, Debian 11+ (vnstat 2.x) |
+
+> [!WARNING]
+> 두 방식을 **동시에 실행하지 마세요.** 컨테이너 중지·알림이 중복되고 상태 파일이 서로 달라집니다.
 
 ## 동작 방식
 
-1. systemd timer 가 5분마다 `check_traffic.sh` 를 실행합니다.
+1. 5분마다(Docker 는 `CHECK_INTERVAL_SEC`) `check_traffic.sh` 가 실행됩니다.
 2. `vnstat --json` 으로 이번 달 송신량(tx)을 읽어 `LIMIT_TIB` 와 비교합니다.
 3. 초과 시 `CONTAINERS` 중 **실행 중인 컨테이너만** 중지합니다. (기본: transmission, qbittorrent, jdownloader, slskd)
-   - **자동 탐지**: 매 점검마다 컨테이너별 누적 송신량(`/proc/<pid>/net/dev`)을 기록해 두고, 한도 초과 시
-     직전 점검 대비 증가분이 `AUTO_MIN_MB` 이상인 컨테이너를 큰 순서로 최대 `AUTO_MAX` 개 추가 중지합니다.
-     `PROTECTED` 목록과 호스트 네트워크 컨테이너는 제외됩니다.
+   - **자동 탐지**: 매 점검마다 컨테이너별 누적 송신량을 기록해 두고, 한도 초과 시 직전 점검 대비 증가분이
+     `AUTO_MIN_MB` 이상인 컨테이너를 큰 순서로 최대 `AUTO_MAX` 개 추가 중지합니다.
+     `PROTECTED` 목록, 이 도구 자신(`SELF_CONTAINER`), 호스트 네트워크 컨테이너는 제외됩니다.
+     송신량은 네이티브에서 `/proc/<pid>/net/dev`, Docker 에서 Docker Engine API(`stats`)로 조회합니다(자동 선택).
    - **\*arr 스택**: 이름/이미지에 `ARR_NAMES` 키워드가 있는 컨테이너를 감지해 "점검하라"는 경고를 보냅니다.
      `ARR_ACTION=stop` 이면 해당 컨테이너도 중지합니다. (Sonarr/Radarr API 로 monitored 플래그를 대량 변경하는 방식은
      복구가 어려워 지원하지 않습니다. 컨테이너를 중지하면 자동 다운로드 요청도 멈춥니다.)
 4. 최초 1회 `[호스트네임] OCI 업로드 트래픽 9TiB 도달` 알림을 보냅니다. 본문에 중지한 컨테이너와
    (없거나 실행 중이 아니라) 건너뛴 컨테이너 목록이 포함됩니다.
-5. 수동 실행(터미널 직접 실행 또는 `--status`) 시 현재 사용량(MiB/GiB/TiB 자동 변환, 사용률 %)을 즉시 알림으로 보내며, systemd 자동 실행 시에는 `DAILY_REPORT_HOUR` 이후 하루 1회 일일 요약을 보냅니다.
-6. 새 달이 시작되면 잠금을 해제하고, 이 스크립트가 중지했던 컨테이너를 자동으로 재시작한 뒤 해제 알림을 보냅니다.
+5. 수동 실행(터미널 직접 실행 또는 `--status`) 시 현재 사용량을 즉시 알림으로 보내며, 자동 실행 시에는
+   `DAILY_REPORT_HOUR` 이후 하루 1회 일일 요약을 보냅니다.
+6. 새 달이 시작되면 잠금을 해제하고, 이 도구가 중지했던 컨테이너를 자동으로 재시작한 뒤 해제 알림을 보냅니다.
 
 알림 제목은 항상 `[호스트네임] 제목` 형식입니다.
 
-## 요구 사항
+> [!NOTE]
+> 한도(`LIMIT_TIB`)는 프리티어 10 TiB 보다 낮게(기본 9) 두어 점검 주기 사이의 초과 송신 여유분을 확보합니다.
+> 5분 동안 1 TiB 이상 송신될 수 있는 환경이라면 `LIMIT_TIB` 를 더 낮추세요.
 
-- Ubuntu (systemd), vnstat 2.x, jq, curl (없으면 `install.sh` 가 apt 로 설치)
-- docker (컨테이너 중지용)
-- Gotify 서버와 애플리케이션 토큰
+## 설정 (`.env`)
 
-## 설치
+```bash
+git clone https://git.siane.kr/siane/oci-traffic-guard.git
+cd oci-traffic-guard
+cp .env.example .env      # 네이티브 install.sh 는 자동 생성하므로 Docker 방식에서만 필요
+nano .env                 # GOTIFY_URL, GOTIFY_TOKEN, CONTAINERS 입력
+chmod 600 .env
+```
+
+### 공통
+
+| 변수 | 설명 | 기본값 |
+|------|------|--------|
+| `IFACE` | 감시 인터페이스. 비우면 기본 라우트 인터페이스 자동 감지 | (자동) |
+| `LIMIT_TIB` | 월간 송신 한도(TiB, 1 이상의 정수) | `9` |
+| `CONTAINERS` | 한도 초과 시 중지할 컨테이너 이름(공백 구분) | `transmission qbittorrent jdownloader slskd` |
+| `GOTIFY_URL` | Gotify 서버 주소 (`https://`, `/message` 생략 시 자동 보정) | (필수) |
+| `GOTIFY_TOKEN` | Gotify 앱 토큰 | (필수) |
+| `HOST_NAME` | 알림 제목의 `[호스트네임]`. 비우면 hostname | (자동) |
+| `AUTO_DETECT` | 업로드 많은 컨테이너 자동 탐지 | `true` |
+| `AUTO_MIN_MB` | 점검 주기당 이 값(MB) 이상 송신 시 자동 중지 대상 | `500` |
+| `AUTO_MAX` | 1회 점검당 자동 중지 최대 개수 | `3` |
+| `PROTECTED` | 자동 중지에서 제외할 컨테이너 | `tailscale` |
+| `ARR_NAMES` | \*arr 탐지 키워드 | sonarr radarr lidarr readarr prowlarr bazarr whisparr |
+| `ARR_ACTION` | `warn`(경고) / `stop`(중지) | `warn` |
+| `DAILY_REPORT_HOUR` | 일일 사용량 요약 알림 시각 (`0`-`23`, 비우면 끔) | `09` |
+
+### Docker 전용
+
+| 변수 | 설명 | 기본값 |
+|------|------|--------|
+| `CHECK_INTERVAL_SEC` | 점검 주기(초, 30 이상) | `300` |
+| `RUN_TEST_ON_START` | 컨테이너 시작 시 1회 테스트 알림 | `true` |
+| `SELF_CONTAINER` | 이 도구의 컨테이너 이름 (항상 중지 대상에서 제외) | `oci-traffic-guard` |
+| `TZ` | 컨테이너 타임존 (`docker-compose.yml` 기본 `Asia/Seoul`) | `Asia/Seoul` |
+| `VNSTAT_READONLY` | `true` 면 내장 vnstatd 를 켜지 않고 호스트 vnstat DB 사용 | `false` |
+| `VNSTAT_DB_SOURCE` | compose 에서 `/var/lib/vnstat` 에 마운트할 원본 (볼륨 이름 또는 호스트 경로) | `vnstat-db` 볼륨 |
+| `VNSTAT_DB_MODE` | compose vnstat 마운트 모드 (`rw`/`ro`) | `rw` |
+
+`.env` 를 수정하면 네이티브는 다음 실행(최대 5분)부터 적용되고, Docker 는 컨테이너를 재생성(`docker compose up -d`)해야 합니다.
+
+---
+
+## 방법 1. Docker
+
+### 사전 요구 사항
+
+- Docker Engine 20.10+ 와 Docker Compose v2 (`docker compose`) — Compose 를 쓰는 경우
+- 감시 대상 컨테이너가 같은 호스트의 Docker 에서 실행 중이어야 합니다.
+
+> [!IMPORTANT]
+> - 컨테이너는 호스트 트래픽을 보기 위해 **`network_mode: host`(`--network host`)** 로 실행합니다.
+> - 컨테이너 중지/시작과 컨테이너별 송신량 조회를 위해 `/var/run/docker.sock` 을 마운트합니다.
+>   Docker 소켓은 사실상 호스트 root 권한이므로 신뢰할 수 있는 이미지(이 저장소에서 직접 빌드)만 사용하세요.
+> - 알림 제목에 호스트 이름이 나오도록 `uts: host`(`--uts host`)를 사용합니다. (`HOST_NAME` 으로 직접 지정해도 됩니다)
+
+### 1-A. docker-compose.yml 사용
+
+```bash
+docker compose up -d --build          # 빌드 + 실행
+docker compose logs -f                # 로그 확인
+docker compose ps                     # 상태(healthy) 확인
+```
+
+[docker-compose.yml](docker-compose.yml) 은 `.env` 를 `env_file` 로 읽고, 상태(`oci-traffic-state`)와 vnstat DB(`vnstat-db`)를
+named volume 으로 보존합니다.
+
+### 1-B. docker 명령줄 사용
+
+```bash
+docker build -t oci-traffic-guard .
+
+docker run -d \
+  --name oci-traffic-guard \
+  --restart unless-stopped \
+  --init \
+  --network host \
+  --uts host \
+  --env-file .env \
+  -e TZ=Asia/Seoul \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v oci-traffic-state:/var/lib/oci-traffic \
+  -v vnstat-db:/var/lib/vnstat \
+  oci-traffic-guard
+```
+
+> `docker run --env-file` 은 값의 따옴표(`"9"`)를 그대로 전달하지만, 이 도구가 따옴표를 제거해 처리하므로
+> `.env.example` 형식을 그대로 사용할 수 있습니다.
+
+### 멀티 플랫폼 빌드 (amd64 + arm64)
+
+OCI 프리티어는 AMD64 와 ARM64(Ampere) 인스턴스가 모두 흔합니다. 인스턴스에서 직접 `docker build` 하면 해당 아키텍처로
+빌드됩니다. 한 번에 두 아키텍처 이미지를 만들려면 buildx 를 사용합니다.
+
+```bash
+docker buildx create --use --name oci-builder           # 최초 1회
+docker buildx build --platform linux/amd64,linux/arm64 -t oci-traffic-guard:latest .
+# 레지스트리에 올리려면 -t <레지스트리>/oci-traffic-guard:latest --push 를 추가합니다.
+```
+
+### 호스트의 vnstat DB 를 그대로 쓰고 싶다면
+
+호스트에 이미 vnstat 2.x 가 누적 기록을 가지고 있다면 내장 vnstatd 대신 호스트 DB 를 읽기 전용으로 사용할 수 있습니다.
+
+```ini
+# .env
+VNSTAT_READONLY="true"
+VNSTAT_DB_SOURCE="/var/lib/vnstat"
+VNSTAT_DB_MODE="ro"
+```
+
+docker 명령줄에서는 `-v /var/lib/vnstat:/var/lib/vnstat:ro -e VNSTAT_READONLY=true` 로 대체합니다.
+이 경우 호스트의 `vnstat` 서비스가 계속 실행 중이어야 하며, 호스트와 컨테이너의 vnstat 메이저 버전(2.x)이 같아야 합니다.
+
+### 운영 명령
+
+```bash
+docker exec oci-traffic-guard /app/check_traffic.sh --test     # 알림 테스트(기본 설정·현재 사용량)
+docker exec -t oci-traffic-guard /app/check_traffic.sh --status # 현재 사용량 알림 즉시 발송
+docker exec oci-traffic-guard vnstat -i <IFACE> -m             # 월간 통계
+docker exec oci-traffic-guard cat /var/lib/oci-traffic/state   # 차단 상태 확인
+git pull && docker compose up -d --build                       # 업데이트
+```
+
+### 제거 (Docker)
+
+```bash
+docker compose down                 # 컨테이너 제거 (볼륨 유지)
+docker compose down -v              # 볼륨(상태, vnstat DB)까지 삭제
+# docker 명령줄: docker rm -f oci-traffic-guard && docker volume rm oci-traffic-state vnstat-db
+```
+
+---
+
+## 방법 2. 네이티브 (Ubuntu / Debian)
+
+### 요구 사항
+
+- Ubuntu 20.04 이상 또는 Debian 11 이상 (systemd, apt). **vnstat 2.x 필요** — Ubuntu 18.04 / Debian 10 의 vnstat 1.x 는 미지원
+- `install.sh` 가 vnstat, jq, curl, iproute2, util-linux 를 apt 로 설치합니다.
+- docker (감시 대상 컨테이너가 Docker 에서 실행 중인 경우)
+
+### 설치
 
 ```bash
 git clone https://git.siane.kr/siane/oci-traffic-guard.git
@@ -37,7 +195,7 @@ sudo ./install.sh
 
 `install.sh` 가 수행하는 작업:
 
-1. vnstat, jq, curl 설치 확인
+1. OS(Ubuntu/Debian)·systemd·vnstat 버전 확인 후 필수 패키지 설치
 2. 저장소의 `check_traffic.sh` 에 실행 권한 부여 (`/usr/local/bin` 으로 복사하지 않음)
 3. 저장소 루트에 `.env` 생성 (`.env.example` 복사, 권한 600) 후
    `GOTIFY_URL`, `CONTAINERS`, `GOTIFY_TOKEN` 이 비어 있으면 직접 입력받음 (토큰은 화면에 표시되지 않음)
@@ -48,38 +206,13 @@ sudo ./install.sh
    - 인터페이스를 바꾸려면 `.env` 의 `IFACE` 를 비우고 `sudo ./install.sh` 를 다시 실행하세요.
 5. 테스트 알림 전송 (기본 설정 요약 포함)
 
-> 비대화형 환경에서는 `sudo GOTIFY_TOKEN=xxxx ./install.sh` 처럼 토큰을 환경변수로 전달하거나,
-> 미리 `.env` 를 작성해 두세요.
+> 비대화형 환경에서는 `sudo GOTIFY_TOKEN=xxxx ./install.sh` 처럼 토큰을 환경변수로 전달하거나, 미리 `.env` 를 작성해 두세요.
 
 > [!IMPORTANT]
 > 스크립트와 `.env` 는 저장소 폴더에서 직접 사용됩니다. 폴더를 옮기거나 삭제하면
 > 옮긴 위치에서 `sudo ./install.sh` 를 다시 실행해야 합니다.
 
-## 설정 (`.env`)
-
-| 변수 | 설명 | 기본값 |
-|------|------|--------|
-| `IFACE` | 감시 인터페이스. 비우면 자동 감지 | (자동) |
-| `LIMIT_TIB` | 월간 송신 한도(TiB, 정수) | `9` |
-| `CONTAINERS` | 중지할 컨테이너 이름(공백 구분) | `transmission qbittorrent jdownloader slskd` |
-| `GOTIFY_URL` | Gotify 서버 주소 (`https://`, `/message` 생략 시 자동 보정) | (입력) |
-| `GOTIFY_TOKEN` | Gotify 앱 토큰 | (입력) |
-| `AUTO_DETECT` | 업로드 많은 컨테이너 자동 탐지 | `true` |
-| `AUTO_MIN_MB` | 점검 주기당 이 값(MB) 이상 송신 시 대상 | `500` |
-| `AUTO_MAX` | 1회 점검당 자동 중지 최대 개수 | `3` |
-| `PROTECTED` | 자동 중지에서 제외할 컨테이너 | `tailscale` |
-| `ARR_NAMES` | *arr 탐지 키워드 | sonarr radarr lidarr readarr prowlarr bazarr whisparr |
-| `ARR_ACTION` | `warn`(경고) / `stop`(중지) | `warn` |
-| `DAILY_REPORT_HOUR` | 일일 사용량 요약 알림 시각 (`0`-`23`, 비우면 끔) | `09` |
-
-> [!NOTE]
-> 한도(`LIMIT_TIB`)는 오라클 프리티어 10 TiB 보다 낮게(기본 9) 두어 점검 주기 사이의 초과 송신 여유분을 확보합니다.
-> 중지한 컨테이너(자동 탐지·*arr 포함)는 다음 달 1일에 자동 재시작됩니다.
-
-`CONTAINERS`, `GOTIFY_URL` 이 비어 있으면 스크립트는 오류로 종료합니다.
-`.env` 를 수정한 뒤에는 다음 실행(최대 5분)부터 바로 적용되며 재설치는 필요 없습니다.
-
-## 사용 및 확인
+### 사용 및 확인
 
 ```bash
 sudo ./check_traffic.sh --test            # 알림 전송 테스트 (기본 설정·현재 사용량 요약 발송)
@@ -93,20 +226,26 @@ vnstat -i <IFACE> -m                      # 월간 통계 확인
 상태 파일은 `/var/lib/oci-traffic/state` 에 저장됩니다(차단된 월, 중지한 컨테이너).
 수동으로 차단 상태를 초기화하려면 이 파일을 삭제하세요.
 
+### 제거 (네이티브)
+
+```bash
+sudo ./install.sh --uninstall     # timer/service 제거 (.env 와 상태는 유지)
+sudo rm -rf /var/lib/oci-traffic  # 상태까지 삭제하려면
+```
+
+---
+
 ## 문제 해결
 
 | 증상 | 확인 |
 |------|------|
 | 알림이 오지 않음 / `404` 오류 | `GOTIFY_URL`(예: `https://도메인/message`), `GOTIFY_TOKEN` 확인 후 `--test` 재실행 |
-| `vnstat 데이터를 읽지 못했습니다` | 설치 직후에는 데이터가 쌓이기까지 몇 분 걸림. `vnstat --iflist` 로 인터페이스 확인 |
-| 인터페이스가 다름 | `.env` 의 `IFACE` 에 직접 지정 후 `sudo vnstat --add -i <IFACE>` |
-| 폴더 이동 후 동작 안 함 | 새 위치에서 `sudo ./install.sh` 재실행 |
-
-## 제거
-
-```bash
-sudo systemctl disable --now oci-traffic.timer
-sudo rm /etc/systemd/system/oci-traffic.{service,timer}
-sudo systemctl daemon-reload
-sudo rm -rf /var/lib/oci-traffic
-```
+| `vnstat 데이터를 읽지 못했습니다` | 설치/시작 직후에는 데이터가 쌓이기까지 몇 분 걸림. `vnstat --iflist`, `IFACE` 확인 |
+| 인터페이스가 다름 | `.env` 의 `IFACE` 에 직접 지정 (네이티브는 `sudo vnstat --add -i <IFACE>`) |
+| Docker: `인터페이스를 찾을 수 없습니다` | `network_mode: host`(`--network host`) 로 실행했는지 확인 |
+| Docker: 컨테이너가 중지되지 않음 | `/var/run/docker.sock` 마운트 확인, 컨테이너 이름이 `CONTAINERS` 와 정확히 일치하는지 확인 |
+| Docker: 알림 제목에 컨테이너 ID | `uts: host`(`--uts host`) 적용 또는 `HOST_NAME` 지정 |
+| Docker: 자동 탐지가 동작하지 않음 | 첫 점검에는 비교할 이전 기록이 없어 다음 점검부터 동작. `docker logs` 확인 |
+| 컨테이너가 재부팅 후 다시 시작됨 | `restart: always` 인 컨테이너는 호스트/도커 재시작 시 되살아납니다. 5분 내 다시 중지되지만, `unless-stopped` 로 바꾸는 것을 권장 |
+| 네이티브: 폴더 이동 후 동작 안 함 | 새 위치에서 `sudo ./install.sh` 재실행 |
+| `LIMIT_TIB 는 ... 정수여야 합니다` | `.env` 의 숫자 설정(`LIMIT_TIB`, `AUTO_MIN_MB`, `AUTO_MAX`)에 정수만 입력 |
